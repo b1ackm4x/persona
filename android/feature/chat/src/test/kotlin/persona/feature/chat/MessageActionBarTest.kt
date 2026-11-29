@@ -4,6 +4,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -18,6 +19,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
@@ -507,8 +509,101 @@ class MessageActionBarTest {
                         "$s dark=$d width=$w: actions $moreBounds overlap usage $usageBounds",
                         moreBounds.right <= usageBounds.left,
                     )
+                    assertTrue(
+                        "$s dark=$d width=$w: usage $usageBounds collapsed",
+                        usageBounds.right > usageBounds.left,
+                    )
                     rule.onNodeWithTag("user-action-bar-u#1").assertIsDisplayed()
                 }
+            }
+        }
+    }
+
+    @Test fun quickActionButtonsMeetMinimumTouchTargetAndAcceptEdgeTapsAcrossStyles() {
+        var quotes = 0
+        var edits = 0
+        var forks = 0
+        val menu = MessageMenuState().apply {
+            quote = { quotes++ }
+            edit = { edits++ }
+            fork = { forks++ }
+        }
+        val replyItem = Item("a#1", role = "assistant", kind = "text", text = "Completed reply", ts = "2026-11-29T05:31:00Z")
+        val replyTarget = MessageTarget("a#1", "Completed reply", user = false)
+        val userTarget = MessageTarget("u#1", "Sent prompt", user = true, editText = "Sent prompt")
+        val usage = ReplyUsageView("价值 $0.12", listOf("本轮明细"), "本轮明细")
+        var style by mutableStateOf(AppStyle.Glass)
+
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = style) {
+                CompositionLocalProvider(LocalChatRowActions provides rowActions(menu)) {
+                    Box(Modifier.testTag("touch-stage").padding(Tokens.Space.xl)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xl)) {
+                            ReplyActionFooter(replyItem, replyTarget, streaming = false, usage = usage)
+                            UserBubbleActionBar(userTarget, menu)
+                        }
+                    }
+                }
+            }
+        }
+
+        val minTouchPx = with(rule.density) { Tokens.MinTouch.android.toPx() }
+        val compactHeightPx = with(rule.density) { Tokens.Space.Standard.xxl.toPx() }
+        val replyTags = listOf("reply-action-a#1-copy", "reply-action-a#1-quote", "reply-action-a#1-fork", "reply-action-a#1-more")
+        val userTags = listOf("user-action-u#1-copy", "user-action-u#1-quote", "user-action-u#1-edit", "user-action-u#1-more")
+        val stageNode = rule.onNodeWithTag("touch-stage")
+
+        for (s in AppStyle.entries) {
+            rule.runOnUiThread {
+                style = s
+                quotes = 0
+                edits = 0
+                forks = 0
+                menu.close()
+            }
+            rule.waitForIdle()
+
+            for (tag in replyTags + userTags) {
+                val node = rule.onNodeWithTag(tag).fetchSemanticsNode()
+                val visual = node.boundsInRoot
+                val touch = node.touchBoundsInRoot
+                assertEquals("$s $tag compact visual height", compactHeightPx, visual.height, 0.5f)
+                assertTrue("$s $tag touch width ${touch.width} < $minTouchPx", touch.width >= minTouchPx - 0.5f)
+                assertTrue("$s $tag touch height ${touch.height} < $minTouchPx", touch.height >= minTouchPx - 0.5f)
+            }
+
+            // Real taps in the 48dp ring around a middle reply button (above, below, left outer edge, right outer edge)
+            // must all hit Quote and never miss or hit adjacent Copy/Fork.
+            val stageBounds = stageNode.fetchSemanticsNode().boundsInRoot
+            val replyQuoteVisual = rule.onNodeWithTag("reply-action-a#1-quote").fetchSemanticsNode().boundsInRoot
+            val verticalEdge = with(rule.density) { 6.dp.toPx() }
+            val horizontalEdge = with(rule.density) { 20.dp.toPx() }
+            val replyEdgePoints = listOf(
+                Offset(replyQuoteVisual.center.x, replyQuoteVisual.top - verticalEdge),
+                Offset(replyQuoteVisual.center.x, replyQuoteVisual.bottom + verticalEdge),
+                Offset(replyQuoteVisual.center.x - horizontalEdge, replyQuoteVisual.center.y),
+                Offset(replyQuoteVisual.center.x + horizontalEdge, replyQuoteVisual.center.y),
+            )
+            for ((index, point) in replyEdgePoints.withIndex()) {
+                stageNode.performTouchInput { click(Offset(point.x - stageBounds.left, point.y - stageBounds.top)) }
+                rule.waitForIdle()
+                assertEquals("$s reply Quote edge tap #$index", index + 1, quotes)
+                assertEquals("$s reply Quote edge tap #$index must not hit Fork", 0, forks)
+            }
+
+            // Same 48dp ring check on UserBubbleActionBar's Edit button (above, below, left, right edges).
+            val userEditVisual = rule.onNodeWithTag("user-action-u#1-edit").fetchSemanticsNode().boundsInRoot
+            val userEdgePoints = listOf(
+                Offset(userEditVisual.center.x, userEditVisual.top - verticalEdge),
+                Offset(userEditVisual.center.x, userEditVisual.bottom + verticalEdge),
+                Offset(userEditVisual.center.x - horizontalEdge, userEditVisual.center.y),
+                Offset(userEditVisual.center.x + horizontalEdge, userEditVisual.center.y),
+            )
+            for ((index, point) in userEdgePoints.withIndex()) {
+                stageNode.performTouchInput { click(Offset(point.x - stageBounds.left, point.y - stageBounds.top)) }
+                rule.waitForIdle()
+                assertEquals("$s user Edit edge tap #$index", index + 1, edits)
+                assertNull("$s user Edit edge tap #$index must not hit More", menu.target)
             }
         }
     }

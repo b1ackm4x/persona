@@ -1,14 +1,18 @@
 package persona.feature.chat
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,7 +31,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -43,6 +46,7 @@ import persona.core.designsystem.JIcon
 import persona.core.designsystem.JSheet
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
+import persona.core.designsystem.clipDrawing
 import persona.core.designsystem.currentLocale
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
@@ -278,7 +282,7 @@ private fun QuickActionRow(
     }
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.flush),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (action in actions) {
@@ -319,23 +323,40 @@ private fun QuickActionIconButton(
     tag: String,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    // Keep the 32dp visual circle and compact row height while guaranteeing Android's 48dp minimum touch target
+    // horizontally (non-overlapping Tokens.MinTouch.android width) and vertically (unclipped clickable expansion; DS-06).
     Box(
         Modifier
-            .size(Tokens.Space.Standard.xxl)
-            .clip(CircleShape)
-            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .width(Tokens.MinTouch.android)
+            .height(Tokens.Space.Standard.xxl)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = label,
+                onClick = onClick,
+            )
             .semantics { contentDescription = label }
             .testTag(tag),
         contentAlignment = Alignment.Center,
     ) {
-        JIcon(
-            icon = icon,
-            contentDescription = null,
-            modifier = Modifier.stableAlpha(alpha),
-            size = Tokens.Size.markS,
-            tint = tint,
-            decorative = true,
-        )
+        Box(
+            Modifier
+                .size(Tokens.Space.Standard.xxl)
+                .clipDrawing(CircleShape)
+                .indication(interaction, LocalIndication.current),
+            contentAlignment = Alignment.Center,
+        ) {
+            JIcon(
+                icon = icon,
+                contentDescription = null,
+                modifier = Modifier.stableAlpha(alpha),
+                size = Tokens.Size.markS,
+                tint = tint,
+                decorative = true,
+            )
+        }
     }
 }
 
