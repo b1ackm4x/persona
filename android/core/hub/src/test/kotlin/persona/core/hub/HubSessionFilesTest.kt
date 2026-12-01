@@ -1,5 +1,10 @@
 package persona.core.hub
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Protocol
 import okhttp3.Request
@@ -204,7 +209,84 @@ class HubSessionFilesTest {
         catch (failure: HubFailure) { assertEquals(404, failure.status) }
         assertFalse(missing.exists())
         assertEquals(listOf("song.mp3"), (java.io.File(dir, "a").list()!!.toList()).zhAny())
-        dir.deleteRecursively()
+        val _ = dir.deleteRecursively()
+    }
+
+    @Test fun downloadStreamsWithExtendedTimeoutByteProgressAndCleanCancellation(): Unit = runBlocking {
+        assertTrue(HubSessionFiles.DOWNLOAD_TIMEOUT_SECONDS >= 120L)
+        val streamCalls = mutableListOf<Pair<String, Long>>()
+        val bytes = ByteArray(260_000) { (it % 251).toByte() }
+        val api = HubSessionFiles(
+            { error("buffered request used for a download") },
+            downloadStream = { path, seconds ->
+                streamCalls += path to seconds
+                Response.Builder()
+                    .request(Request.Builder().url("https://example.com$path").build())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("response")
+                    .body(bytes.toResponseBody())
+                    .build()
+            },
+        )
+        val reported = mutableListOf<Pair<Long, Long>>()
+        val out = java.io.ByteArrayOutputStream()
+        val totalWritten = api.download("m", "/w", "docs/spec.pdf", out) { done, total ->
+            reported += done to total
+        }
+        assertEquals(260_000L, totalWritten)
+        assertArrayEquals(bytes, out.toByteArray())
+        assertEquals(HubSessionFiles.DOWNLOAD_TIMEOUT_SECONDS, streamCalls.single().second)
+        assertEquals(0L to 260_000L, reported.first())
+        assertEquals(260_000L to 260_000L, reported.last())
+        assertTrue(reported.size >= 5)
+
+        // Cancelling mid-stream closes the response body, propagates CancellationException, and cleans up the .part file.
+        var bodyClosed = false
+        val slowBody = object : okhttp3.ResponseBody() {
+            private val buffer = okio.Buffer().write(bytes)
+            override fun contentType(): okhttp3.MediaType? = null
+            override fun contentLength(): Long = bytes.size.toLong()
+            override fun source(): okio.BufferedSource = buffer
+            override fun close() {
+                bodyClosed = true
+                super.close()
+            }
+        }
+        val cancellableApi = HubSessionFiles(
+            { error("buffered request used for a download") },
+            downloadStream = { path, seconds ->
+                streamCalls += path to seconds
+                Response.Builder()
+                    .request(Request.Builder().url("https://example.com$path").build())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("response")
+                    .body(slowBody)
+                    .build()
+            },
+        )
+        val dir = kotlin.io.path.createTempDirectory("dl-cancel").toFile()
+        val into = java.io.File(dir, "partial.pdf")
+        var cancelledCaught = false
+        var ref: Job? = null
+        val job = CoroutineScope(Dispatchers.Unconfined).launch {
+            try {
+                val _ = cancellableApi.download("m", "/w", "docs/partial.pdf", into) { done, _ ->
+                    if (done > 0L) ref?.cancel()
+                }
+            } catch (cancelled: CancellationException) {
+                cancelledCaught = true
+                throw cancelled
+            }
+        }.also { ref = it }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(cancelledCaught)
+        assertTrue(bodyClosed)
+        assertFalse(into.exists())
+        assertTrue(dir.list().orEmpty().isEmpty())
+        val _ = dir.deleteRecursively()
     }
 
     @Test fun fileEditsPostTheirBodiesAndDecodeTheAnswers(): Unit = runBlocking {
