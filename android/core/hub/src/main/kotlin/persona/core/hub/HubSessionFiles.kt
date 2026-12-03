@@ -12,6 +12,7 @@ import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.*
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -219,6 +220,7 @@ class HubSessionFiles internal constructor(
         }
     }
 
+    @OptIn(InternalCoroutinesApi::class)
     private suspend fun copyResponseBody(
         response: Response,
         out: OutputStream,
@@ -226,9 +228,9 @@ class HubSessionFiles internal constructor(
     ): Long {
         val body = requireNotNull(response.body)
         val total = body.contentLength()
-        // Closing the response on coroutine cancellation unblocks a stalled socket read immediately
+        // Closing the response as soon as the job enters Cancelling unblocks a stalled socket read immediately
         // instead of waiting out DOWNLOAD_TIMEOUT_SECONDS.
-        val cancelRegistration = coroutineContext[Job]?.invokeOnCompletion { cause ->
+        val cancelRegistration = coroutineContext[Job]?.invokeOnCompletion(onCancelling = true) { cause ->
             if (cause != null) {
                 val _ = runCatching { response.close() }
             }
@@ -244,6 +246,9 @@ class HubSessionFiles internal constructor(
                     val read = try {
                         input.read(buffer)
                     } catch (e: IOException) {
+                        coroutineContext.ensureActive()
+                        throw e
+                    } catch (e: RuntimeException) {
                         coroutineContext.ensureActive()
                         throw e
                     }
