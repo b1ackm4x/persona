@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -676,16 +677,19 @@ internal class FileDownloadCoordinator(
     private val scope: CoroutineScope,
     private val downloadStream: RemoteStreamDownload,
 ) {
+    private val lock = Any()
     private val mutableProgress = MutableStateFlow<FileDownloadProgress?>(null)
     val progress: StateFlow<FileDownloadProgress?> = mutableProgress.asStateFlow()
 
     var pendingSaveAs: FileDownloadTarget? by mutableStateOf(null)
         private set
 
-    private var job: Job? = null
+    private var nextToken = 0L
+    private var activeToken = 0L
+    private var activeJob: Job? = null
 
     val busy: Boolean
-        get() = job?.isActive == true || mutableProgress.value != null
+        get() = synchronized(lock) { activeToken != 0L }
 
     fun saveDefault(
         context: Context,
@@ -693,29 +697,17 @@ internal class FileDownloadCoordinator(
         feedback: AppFeedback?,
         target: FileDownloadTarget,
     ) {
-        if (busy) return
         val displayName = FileDownload.sanitizeFileName(target.name)
-        mutableProgress.value = FileDownloadProgress(displayName, 0L, target.size)
-        job = scope.launch {
-            try {
-                val saved = FileDownload.saveToMediaStore(context, target, downloadStream) { done, total ->
-                    mutableProgress.value = FileDownloadProgress(displayName, done, total)
-                }
+        val initial = FileDownloadProgress(displayName, 0L, target.size)
+        startTransfer(displayName, initial, resources, feedback) { token ->
+            val saved = FileDownload.saveToMediaStore(context, target, downloadStream) { done, total ->
+                updateProgress(token, FileDownloadProgress(displayName, done, total))
+            }
+            if (isActiveTransfer(token)) {
                 val message = resources.getString(
                     if (saved.inGallery) R.string.files_saved_to_photos else R.string.files_saved_to_downloads,
                 )
                 reportSaved(context, resources, feedback, message, saved)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                val reason = WholeFiles.reason(resources, error)
-                val _ = feedback?.notice(
-                    resources.getString(R.string.files_download_failed, displayName, reason),
-                    FeedbackStyle.Error,
-                )
-            } finally {
-                mutableProgress.value = null
-                job = null
             }
         }
     }
@@ -724,10 +716,12 @@ internal class FileDownloadCoordinator(
         target: FileDownloadTarget,
         launchPicker: (SaveAsDocumentRequest) -> Unit,
     ) {
-        if (busy) return
+        synchronized(lock) {
+            if (activeToken != 0L) return
+            pendingSaveAs = target
+        }
         val cleanName = FileDownload.sanitizeFileName(target.name)
         val mimeType = FileDownload.resolveMimeType(cleanName, target.mime, hasText = target.content?.text != null)
-        pendingSaveAs = target
         launchPicker(SaveAsDocumentRequest(cleanName, mimeType))
     }
 
@@ -737,29 +731,21 @@ internal class FileDownloadCoordinator(
         resources: Resources,
         feedback: AppFeedback?,
     ) {
-        val target = pendingSaveAs
-        pendingSaveAs = null
-        if (uri == null || target == null || busy) return
+        val target = synchronized(lock) {
+            val current = pendingSaveAs
+            pendingSaveAs = null
+            current?.takeIf { activeToken == 0L }
+        } ?: return
+        if (uri == null) return
         val displayName = FileDownload.sanitizeFileName(target.name)
-        mutableProgress.value = FileDownloadProgress(displayName, 0L, target.size)
-        job = scope.launch {
-            try {
-                val saved = FileDownload.saveToDocumentUri(context, uri, target, downloadStream) { done, total ->
-                    mutableProgress.value = FileDownloadProgress(displayName, done, total)
-                }
+        val initial = FileDownloadProgress(displayName, 0L, target.size)
+        startTransfer(displayName, initial, resources, feedback) { token ->
+            val saved = FileDownload.saveToDocumentUri(context, uri, target, downloadStream) { done, total ->
+                updateProgress(token, FileDownloadProgress(displayName, done, total))
+            }
+            if (isActiveTransfer(token)) {
                 val message = resources.getString(R.string.files_saved_as, saved.fileName)
                 reportSaved(context, resources, feedback, message, saved)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                val reason = WholeFiles.reason(resources, error)
-                val _ = feedback?.notice(
-                    resources.getString(R.string.files_download_failed, displayName, reason),
-                    FeedbackStyle.Error,
-                )
-            } finally {
-                mutableProgress.value = null
-                job = null
             }
         }
     }
@@ -770,43 +756,102 @@ internal class FileDownloadCoordinator(
         feedback: AppFeedback?,
         target: FileDownloadTarget,
     ) {
-        if (busy) return
         val content = target.content
         val displayName = FileDownload.sanitizeFileName(target.name)
         val inline = content != null && FileShare.sharesInlineText(content)
-        if (!inline) {
-            mutableProgress.value = FileDownloadProgress(displayName, 0L, target.size)
-        }
-        job = scope.launch {
-            try {
-                val shared = FileShare.shareTarget(context, target, downloadStream) { done, total ->
-                    if (!inline) {
-                        mutableProgress.value = FileDownloadProgress(displayName, done, total)
-                    }
+        val initial = if (!inline) FileDownloadProgress(displayName, 0L, target.size) else null
+        startTransfer(displayName, initial, resources, feedback) { token ->
+            val shared = FileShare.shareTarget(context, target, downloadStream) { done, total ->
+                if (!inline) {
+                    updateProgress(token, FileDownloadProgress(displayName, done, total))
                 }
-                if (!shared) {
-                    val _ = feedback?.notice(resources.getString(R.string.files_share_failed), FeedbackStyle.Error)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                val reason = WholeFiles.reason(resources, error)
-                val _ = feedback?.notice(
-                    resources.getString(R.string.files_download_failed, displayName, reason),
-                    FeedbackStyle.Error,
-                )
-            } finally {
-                mutableProgress.value = null
-                job = null
+            }
+            if (!shared && isActiveTransfer(token)) {
+                val _ = feedback?.notice(resources.getString(R.string.files_share_failed), FeedbackStyle.Error)
             }
         }
     }
 
     fun cancel() {
-        pendingSaveAs = null
-        job?.cancel()
-        job = null
-        mutableProgress.value = null
+        val jobToCancel = synchronized(lock) {
+            pendingSaveAs = null
+            activeToken = 0L
+            val current = activeJob
+            activeJob = null
+            mutableProgress.value = null
+            current
+        }
+        jobToCancel?.cancel()
+    }
+
+    private fun startTransfer(
+        displayName: String,
+        initialProgress: FileDownloadProgress?,
+        resources: Resources,
+        feedback: AppFeedback?,
+        block: suspend (token: Long) -> Unit,
+    ) {
+        val token = synchronized(lock) {
+            if (activeToken != 0L) return
+            val next = nextToken + 1L
+            nextToken = next
+            activeToken = next
+            mutableProgress.value = initialProgress
+            next
+        }
+        val launched = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                block(token)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isActiveTransfer(token)) {
+                    val reason = WholeFiles.reason(resources, error)
+                    val _ = feedback?.notice(
+                        resources.getString(R.string.files_download_failed, displayName, reason),
+                        FeedbackStyle.Error,
+                    )
+                }
+            } finally {
+                finishTransfer(token)
+            }
+        }
+        val shouldStart = synchronized(lock) {
+            if (activeToken == token) {
+                activeJob = launched
+                true
+            } else {
+                false
+            }
+        }
+        if (!shouldStart) {
+            launched.cancel()
+            return
+        }
+        val _ = launched.invokeOnCompletion { finishTransfer(token) }
+        if (!launched.start()) {
+            finishTransfer(token)
+        }
+    }
+
+    private fun isActiveTransfer(token: Long): Boolean = synchronized(lock) { activeToken == token }
+
+    private fun updateProgress(token: Long, value: FileDownloadProgress) {
+        synchronized(lock) {
+            if (activeToken == token) {
+                mutableProgress.value = value
+            }
+        }
+    }
+
+    private fun finishTransfer(token: Long) {
+        synchronized(lock) {
+            if (activeToken == token) {
+                activeToken = 0L
+                activeJob = null
+                mutableProgress.value = null
+            }
+        }
     }
 
     private fun reportSaved(

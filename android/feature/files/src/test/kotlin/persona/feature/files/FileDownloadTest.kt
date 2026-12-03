@@ -16,11 +16,15 @@ import androidx.core.content.FileProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -40,6 +44,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Fake MediaStore / SAF [ContentProvider] recording inserts, updates, deletes and streamed bytes on disk. */
 internal class RecordingDownloadProvider(private val rootDir: File) : ContentProvider() {
@@ -395,5 +400,108 @@ class FileDownloadTest {
             }
         }
         assertFalse(FileDownload.openSavedFile(noViewerContext, uri, "application/pdf"))
+    }
+
+    @Test
+    fun cancellingATransferWhileUnwindingNeverClearsANewerTransfersProgressOrSingleFlightGuard() = runBlocking {
+        val scopeJob = SupervisorJob()
+        val scope = CoroutineScope(scopeJob + Dispatchers.Default)
+        val firstEnteredStream = CompletableDeferred<Unit>()
+        val firstHoldInStream = CompletableDeferred<Unit>()
+        val firstUnwindingStarted = CompletableDeferred<Unit>()
+        val allowFirstToFinishUnwinding = CompletableDeferred<Unit>()
+        val secondProgressReported = CompletableDeferred<Unit>()
+        val allowSecondToComplete = CompletableDeferred<Unit>()
+        val secondPayload = ByteArray(48_000) { (it % 211).toByte() }
+        val thirdCalls = AtomicInteger()
+
+        try {
+            val coordinator = FileDownloadCoordinator(scope) { path, into, onProgress ->
+                when (path) {
+                    "/w/first.pdf" -> {
+                        onProgress(32_768L, 100_000L)
+                        val _ = firstEnteredStream.complete(Unit)
+                        try {
+                            firstHoldInStream.await()
+                            100_000L
+                        } finally {
+                            // Simulate a cancelled transfer still unwinding cleanup after coordinator.cancel() returned.
+                            val _ = firstUnwindingStarted.complete(Unit)
+                            allowFirstToFinishUnwinding.await()
+                            // A late progress callback from the cancelled transfer must also be ignored.
+                            onProgress(65_536L, 100_000L)
+                        }
+                    }
+                    "/w/second.pdf" -> {
+                        onProgress(16_384L, secondPayload.size.toLong())
+                        val _ = secondProgressReported.complete(Unit)
+                        allowSecondToComplete.await()
+                        into.write(secondPayload)
+                        onProgress(secondPayload.size.toLong(), secondPayload.size.toLong())
+                        secondPayload.size.toLong()
+                    }
+                    else -> {
+                        val _ = thirdCalls.incrementAndGet()
+                        error("Unexpected concurrent transfer for $path")
+                    }
+                }
+            }
+
+            val firstTarget = FileDownloadTarget("/w/first.pdf", "first.pdf", 100_000L, mime = "application/pdf")
+            val secondTarget = FileDownloadTarget("/w/second.pdf", "second.pdf", secondPayload.size.toLong(), mime = "application/pdf")
+            val thirdTarget = FileDownloadTarget("/w/third.pdf", "third.pdf", 8_192L, mime = "application/pdf")
+
+            // 1. Start transfer #1 and wait until it is actively streaming.
+            coordinator.saveDefault(context, context.resources, null, firstTarget)
+            withTimeout(5_000) { firstEnteredStream.await() }
+            val firstJob = scopeJob.children.single()
+            assertTrue(coordinator.busy)
+            assertEquals(FileDownloadProgress("first.pdf", 32_768L, 100_000L), coordinator.progress.value)
+            val firstPendingUri = mediaProvider.inserts.single().first
+
+            // 2. Cancel transfer #1; it enters cleanup unwinding but has NOT reached coordinator's finally yet.
+            coordinator.cancel()
+            assertFalse(coordinator.busy)
+            assertNull(coordinator.progress.value)
+            withTimeout(5_000) { firstUnwindingStarted.await() }
+            assertFalse("transfer #1 must still be unwinding before its finally runs", firstJob.isCompleted)
+
+            // 3. Immediately start transfer #2 while transfer #1 is still unwinding.
+            coordinator.saveDefault(context, context.resources, null, secondTarget)
+            withTimeout(5_000) { secondProgressReported.await() }
+            val secondJob = scopeJob.children.first { it !== firstJob }
+            assertTrue(coordinator.busy)
+            assertEquals(FileDownloadProgress("second.pdf", 16_384L, secondPayload.size.toLong()), coordinator.progress.value)
+
+            // 4. Let transfer #1 finish unwinding and exit its finally completely.
+            val _ = allowFirstToFinishUnwinding.complete(Unit)
+            withTimeout(5_000) { firstJob.join() }
+            assertTrue(firstJob.isCompleted && firstJob.isCancelled)
+            assertTrue(firstPendingUri in mediaProvider.deletedUris)
+
+            // Transfer #2's busy state and progress bar must remain intact, and single-flight must reject transfer #3.
+            assertTrue("transfer #2 must stay busy after transfer #1 exits finally", coordinator.busy)
+            assertEquals(
+                FileDownloadProgress("second.pdf", 16_384L, secondPayload.size.toLong()),
+                coordinator.progress.value,
+            )
+            var saveAsPickerLaunched = false
+            coordinator.saveDefault(context, context.resources, null, thirdTarget)
+            coordinator.requestSaveAs(thirdTarget) { saveAsPickerLaunched = true }
+            coordinator.share(context, context.resources, null, thirdTarget)
+            assertEquals(0, thirdCalls.get())
+            assertFalse(saveAsPickerLaunched)
+            assertEquals(listOf(secondJob), scopeJob.children.toList())
+
+            // 5. Let transfer #2 complete normally and verify state resets cleanly.
+            val _ = allowSecondToComplete.complete(Unit)
+            withTimeout(5_000) { secondJob.join() }
+            assertFalse(coordinator.busy)
+            assertNull(coordinator.progress.value)
+            val secondSavedUri = mediaProvider.inserts.last().first
+            assertArrayEquals(secondPayload, mediaProvider.bytesOf(secondSavedUri))
+        } finally {
+            scope.cancel()
+        }
     }
 }
