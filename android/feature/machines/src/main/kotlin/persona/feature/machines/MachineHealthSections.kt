@@ -11,12 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import persona.core.contracts.Machine
 import persona.core.contracts.MachineBrowser
 import persona.core.contracts.api.DoctorCheck
@@ -327,46 +323,17 @@ internal fun LazyListScope.usageWindows(
 }
 
 /**
- * The "Subscription limits" heading with its Used/Remaining scale switch (#36013). A [FlowRow] lets the title and the compact
- * segmented control share a line when they fit and wrap to separate lines on a narrow 360dp screen or with the long Japanese
- * title, so neither is squeezed or clipped. The title keeps [JSectionHeader]'s typography and spacing for every style.
+ * The "Subscription limits" heading with its Used/Remaining scale switch (#36013). [JSectionHeader]'s wrapping action
+ * lets the title and the compact segmented control share a line when they fit and wrap to separate lines on a narrow
+ * 360dp screen or with the long Japanese title, so neither is squeezed or clipped; the design system owns the
+ * typography, spacing and style branches.
  */
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun UsageScaleHeader(scale: UsagePercentScale, onScale: (UsagePercentScale) -> Unit) {
-    val title = stringResource(R.string.machines_usage_title)
     val usedLabel = stringResource(R.string.machines_usage_scale_used)
     val remainingLabel = stringResource(R.string.machines_usage_scale_remaining)
     val modeLabel = stringResource(R.string.machines_usage_scale_label)
-    val palette = PersonaTheme.palette
-    val style = PersonaTheme.style
-    val titleStyle = if (style == AppStyle.Glass) {
-        PersonaTheme.type.caption.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-    } else {
-        PersonaTheme.type.headline.copy(fontSize = 15.sp)
-    }
-    val titleColor = if (style == AppStyle.Glass) palette.ink2 else palette.ink
-    FlowRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(
-                top = if (style == AppStyle.Board) 18.dp.dense else 26.dp.dense,
-                bottom = 10.dp.dense,
-                start = if (style == AppStyle.Brief) 0.dp else 4.dp.dense,
-                end = if (style == AppStyle.Brief) 0.dp else 4.dp.dense,
-            ),
-        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            title,
-            style = titleStyle,
-            color = titleColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.semantics { heading() },
-        )
+    JSectionHeader(title = stringResource(R.string.machines_usage_title), wrapAction = true) {
         JSegmented(
             options = listOf(JSegment(usedLabel), JSegment(remainingLabel)),
             selected = if (scale == UsagePercentScale.Used) 0 else 1,

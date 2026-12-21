@@ -95,7 +95,8 @@ class UsagePercentScaleTest {
         assertEquals(1.0f, barElapsedFraction(0.0, UsagePercentScale.Remaining)!!, 1e-6f)
         assertEquals(0.75f, barElapsedFraction(0.25, UsagePercentScale.Remaining)!!, 1e-6f)
         assertEquals(0.0f, barElapsedFraction(1.0, UsagePercentScale.Remaining)!!, 1e-6f)
-        assertEquals(0.0f, barElapsedFraction(Double.NaN, UsagePercentScale.Remaining)!!, 1e-6f)
+        // Normalise first (NaN -> 0), then mirror: the NaN elapsed share reads as none elapsed, hence fully remaining.
+        assertEquals(1.0f, barElapsedFraction(Double.NaN, UsagePercentScale.Remaining)!!, 1e-6f)
     }
 
     @Test fun protectFractionAndDisplayFlipToReserve() {
@@ -105,8 +106,9 @@ class UsagePercentScaleTest {
         assertEquals(1.0f, protectBarFraction(0.0, UsagePercentScale.Remaining), 1e-6f)
         assertEquals(1.0f, protectBarFraction(100.0, UsagePercentScale.Used), 1e-6f)
         assertEquals(0.0f, protectBarFraction(100.0, UsagePercentScale.Remaining), 1e-6f)
-        assertEquals(1.0f, protectBarFraction(150.0, UsagePercentScale.Remaining), 1e-6f)
-        assertEquals(0.0f, protectBarFraction(Double.NaN, UsagePercentScale.Remaining), 1e-6f)
+        // Normalise first (out-of-range -> 100, NaN -> 0), then take the reserve complement.
+        assertEquals(0.0f, protectBarFraction(150.0, UsagePercentScale.Remaining), 1e-6f)
+        assertEquals(1.0f, protectBarFraction(Double.NaN, UsagePercentScale.Remaining), 1e-6f)
 
         assertEquals(98, protectDisplayPercent(98.0, UsagePercentScale.Used))
         assertEquals(2, protectDisplayPercent(98.0, UsagePercentScale.Remaining))

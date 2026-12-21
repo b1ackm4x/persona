@@ -73,6 +73,7 @@ data class GroupPosition(val first: Boolean, val last: Boolean) {
 }
 
 /** A section heading inside a page: plain text in every style, with an optional count and trailing action. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun JSectionHeader(
     title: String,
@@ -99,6 +100,12 @@ fun JSectionHeader(
     trailingIsFoldAction: Boolean = false,
     /** Actions to move into an overflow menu only when the full title, count and ordinary actions do not fit. */
     overflowActions: List<JAction> = emptyList(),
+    /**
+     * Let the title and the ordinary [action] share a line when they fit and flow onto separate lines on a narrow screen
+     * or with a long title (#36013), instead of the single measured row. Only the ordinary-action path uses it; the
+     * overflow path keeps its measured layout. Defaults off so every existing header keeps its render tree.
+     */
+    wrapAction: Boolean = false,
     // Last, so a caller can pass it as a trailing lambda: `JSectionHeader(title) { … }`.
     action: (@Composable RowScope.() -> Unit)? = null,
 ) {
@@ -116,6 +123,12 @@ fun JSectionHeader(
         .semantics { heading(); fold?.let { stateDescription = it.state } }
     val headerTone = tone?.let { palette.tone(it) }
     val capsuleTone = countTone?.let { palette.status(it) } ?: headerTone
+    val titleColor = when {
+        muted -> palette.ink3
+        headerTone != null -> headerTone.text
+        sub || style == AppStyle.Glass -> palette.ink2
+        else -> palette.ink
+    }
     @Composable
     fun leadingContent() {
         leading?.let { it(); Spacer(Modifier.width(Tokens.Space.xs)) }
@@ -134,12 +147,7 @@ fun JSectionHeader(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 title, style = titleStyle,
-                color = when {
-                    muted -> palette.ink3
-                    headerTone != null -> headerTone.text
-                    sub || style == AppStyle.Glass -> palette.ink2
-                    else -> palette.ink
-                },
+                color = titleColor,
                 maxLines = if (wrap) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
@@ -155,13 +163,43 @@ fun JSectionHeader(
         }
     }
     @Composable
-    fun ordinaryActions() {
-        if (trailing != null || action != null) Spacer(Modifier.width(Tokens.Space.s))
+    fun ordinaryActions(leadingSpacer: Boolean = true) {
+        // The row layout keeps a fixed gap here; a flow layout already arranges spaced gaps between its children.
+        if (leadingSpacer && (trailing != null || action != null)) Spacer(Modifier.width(Tokens.Space.s))
         trailing?.let {
             Text(it, style = PersonaTheme.type.caption, color = palette.ink3, maxLines = 1,
                 modifier = if (trailingIsFoldAction && fold != null) Modifier.clearAndSetSemantics {} else Modifier)
         }
         if (action != null) Row { action.invoke(this) }
+    }
+    if (wrapAction && overflowActions.isEmpty()) {
+        // A flow instead of the measured single row: the title and action share a line when they fit and wrap to separate
+        // lines on a narrow screen or with a long title, with no weighted child in an unconstrained flow measurement.
+        FlowRow(
+            modifier = headerModifier(),
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            leadingContent()
+            Text(
+                title,
+                style = titleStyle,
+                color = titleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            count?.let {
+                if (capsuleTone == null) Text("$it", style = PersonaTheme.type.micro, color = palette.ink3)
+                else {
+                    Text("$it", style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold), color = capsuleTone.text, maxLines = 1,
+                        modifier = Modifier.clip(CircleShape).background(capsuleTone.tint)
+                            .padding(horizontal = SectionHeaderTokens.countPadding, vertical = SectionHeaderTokens.countPaddingVertical))
+                }
+            }
+            ordinaryActions(leadingSpacer = false)
+        }
+        return
     }
     if (overflowActions.isEmpty()) {
         Row(
