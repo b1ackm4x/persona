@@ -3,7 +3,7 @@
 // the model picker; a reply whose model is unknown is skipped, and nothing goes inside an exchange.
 
 import { legacyEngineSwitch } from "./engine-switch";
-import { cleanModelRef, cutSnapshotDate, modelDisplayName, sameModelId } from "./model-display";
+import { cleanModelRef, modelDisplayName, sameModelId, stripModelRouteAndDate } from "./model-display";
 import { resolveAgyEffortVariant, splitAgyEffortVariant } from "./model-variant-groups";
 import { isOrchestratorModelId } from "./orchestrator-model-id";
 import type { ChatLine, ChatLinesOptions, Segment } from "./turns";
@@ -24,15 +24,9 @@ export interface ModelChange {
  *  "@<date>", a trailing "-YYYYMMDD" or calendar-valid "-YYMMDD" (with an optional 1-2 digit build counter).
  *  A context-size suffix ("[1m]") stays: it names another model to compare with. Version hyphens are kept as hyphens. */
 export function bareModel(id: string): string {
-  let s = id.trim();
-  s = s.slice(s.lastIndexOf("/") + 1);
-  s = s.replace(/^(?:[a-z]+\.)?anthropic\./i, "");
-  s = s.replace(/@[^@]*$/, "");
-  s = s.replace(/-v\d+:\d+(?=(?:\[[^\]]*\])?$)/i, ""); // only with the colon: "deepseek-v3" is a model
-  const window = /\[[^\]]*\]$/.exec(s);
-  if (window) s = cutSnapshotDate(s.slice(0, window.index)) + s.slice(window.index);
-  else s = cutSnapshotDate(s);
-  return s || id.trim();
+  const t = id.trim(), m = /\[[^\]]*\]$/.exec(t);
+  const base = stripModelRouteAndDate(m ? t.slice(0, m.index) : t);
+  return (base ? base + (m ? m[0] : "") : "") || t;
 }
 
 /** A model id as the chat names it, its name for people (#26534, lib/model-display.ts): "claude-sonnet-4-5-20250929" →
