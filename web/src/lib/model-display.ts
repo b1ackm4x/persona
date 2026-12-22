@@ -125,7 +125,7 @@ const word = (w: string): string =>
   BRANDS[w] ??
   (/^\d[\d.]*$|^o\d+$/.test(w)
     ? w
-    : /^[b-df-hj-np-tv-xz]{1,4}$|^\d+[bkm]$/.test(w)
+    : (w.length <= 4 && /^[a-z]+$/.test(w) && !/[aeiouy]/.test(w)) || /^\d+[bkm]$/.test(w)
       ? w.toUpperCase()
       : cap(w));
 
