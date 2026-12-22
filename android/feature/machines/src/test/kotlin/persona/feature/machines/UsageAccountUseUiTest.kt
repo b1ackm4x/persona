@@ -8,8 +8,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.test.assertDoesNotExist
-import androidx.compose.ui.test.assertExists
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -139,23 +137,29 @@ class UsageAccountUseUiTest {
 
     @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
     @Test fun useLinesSurviveTheUsedRemainingScaleSwitch() {
+        // Distinct whole percents keep every exact-text query unique on both scales: used 42/20/70 maps to remaining 58/80/30.
         val accounts = listOf(
-            account("agy-active", "Active Account", UsageAccountUse(state = "active", activeOn = listOf("Desk"))),
-            account("agy-standby", "Standby Account", UsageAccountUse(state = "standby")),
+            account("agy-active", "Active Account", UsageAccountUse(state = "active", activeOn = listOf("Desk")), usedPercent = 42.0),
+            account("agy-standby", "Standby Account", UsageAccountUse(state = "standby"), usedPercent = 20.0),
             account(
                 "agy-cooling",
                 "Cooling Account",
                 UsageAccountUse(state = "cooling", coolingUntil = coolingAt()),
+                usedPercent = 70.0,
             ),
         )
         render(accounts, withScale = true)
 
         rule.onNodeWithText("42%").assertExists()
+        rule.onNodeWithText("20%").assertExists()
+        rule.onNodeWithText("70%").assertExists()
         val remainingLabel = rule.activity.getString(R.string.machines_usage_scale_remaining)
         rule.onNodeWithText(remainingLabel).performClick()
         rule.waitForIdle()
 
         rule.onNodeWithText("58%").assertExists()
+        rule.onNodeWithText("80%").assertExists()
+        rule.onNodeWithText("30%").assertExists()
         // The use status lines are independent of the percent scale and remain visible.
         rule.onNodeWithText("In use on Desk").assertExists()
         rule.onNodeWithText("Standby").assertExists()
