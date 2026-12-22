@@ -1142,6 +1142,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		handed(err)
 		return res, round, supervisequeue.WithWriterRefusal(err)
 	}
+	s.relays.setup.Unreachable().Clear(to) // it took a message: cards go to it again (#38697)
 	if s.isBackground(ctx, to) && res.SessionID != "" && res.SessionID != to {
 		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)
 	}
@@ -1799,6 +1800,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	c, err := s.accessibleConversation(ctx, self, a.ID)
 	if err != nil {
 		return "", err
+	}
+	if !s.healthOn() && runSpace(c) == SpaceHealth {
+		return "", errHealthDisabled
 	}
 	side, fromSide := ctx.Value(asideCallerKey{}).(asideCallerRef)
 	toSource := fromSide && side.source == self && side.source == c.SessionID && side.session != self
