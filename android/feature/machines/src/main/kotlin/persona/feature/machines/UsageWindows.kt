@@ -25,7 +25,7 @@ internal enum class UsagePercentScale(val key: String) {
 
     companion object {
         /** Unknown, null or an older value falls back to the historical [Used] view. */
-        fun fromKey(raw: String?): UsagePercentScale = values().firstOrNull { it.key == raw } ?: Used
+        fun fromKey(raw: String?): UsagePercentScale = entries.firstOrNull { it.key == raw } ?: Used
     }
 }
 

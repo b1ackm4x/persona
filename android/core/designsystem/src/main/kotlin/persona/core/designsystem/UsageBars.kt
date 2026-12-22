@@ -73,6 +73,9 @@ private const val ChartInsideLabelThreshold: Float = 0.8f
  */
 data class JProtectLine(val fraction: Float, val label: String, val hatchStart: Boolean = false)
 
+/** Clamp a unit fraction to 0..1; NaN becomes 0 so offset and width geometry never receives it. */
+private fun Float.clampUnit(): Float = if (isNaN()) 0f else coerceIn(0f, 1f)
+
 /**
  * A window's bar: [used] 0 to 1 and, with [elapsed], a tick where an even pace would be (the share of the window that has passed).
  * Use left of the tick is behind the pace. A [tone] turns the fill to that role's colour, as [JLinearProgress] does. With a [protect]
@@ -83,11 +86,15 @@ data class JProtectLine(val fraction: Float, val label: String, val hatchStart: 
 fun JUsageBar(used: Float, modifier: Modifier = Modifier, elapsed: Float? = null, tone: Tone? = null, protect: JProtectLine? = null) {
     val palette = PersonaTheme.palette
     val caution = palette.tone(Tone.Caution)
-    Column(modifier.fillMaxWidth().then(if (protect != null) Modifier.semantics(mergeDescendants = true) { contentDescription = protect.label } else Modifier)) {
-        if (protect != null) {
-            val at = protect.fraction.coerceIn(0f, 1f)
+    // External callers may pass NaN fractions; normalise every geometric input once before any offset or width math.
+    val usedFraction = used.clampUnit()
+    val elapsedFraction = elapsed?.clampUnit()
+    val protectLine = protect?.let { it.copy(fraction = it.fraction.clampUnit()) }
+    Column(modifier.fillMaxWidth().then(if (protectLine != null) Modifier.semantics(mergeDescendants = true) { contentDescription = protectLine.label } else Modifier)) {
+        if (protectLine != null) {
+            val at = protectLine.fraction
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                if (protect.hatchStart) {
+                if (protectLine.hatchStart) {
                     // Remaining scale: the reserve zone is on the left. Edge anchors hug the bar's sides; the middle is centred on
                     // the notch (the web Meter's flag alignment), so the label never runs past either edge.
                     val anchor = when {
@@ -98,7 +105,7 @@ fun JUsageBar(used: Float, modifier: Modifier = Modifier, elapsed: Float? = null
                     val centreShift = maxWidth * (at - 0.5f)
                     Box(Modifier.fillMaxWidth().clearAndSetSemantics {}, contentAlignment = anchor) {
                         Text(
-                            protect.label,
+                            protectLine.label,
                             modifier = if (at > 0.18f && at < 0.82f) Modifier.offset(x = centreShift) else Modifier,
                             style = PersonaTheme.type.caption, color = caution.text, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
                         )
@@ -106,17 +113,17 @@ fun JUsageBar(used: Float, modifier: Modifier = Modifier, elapsed: Float? = null
                 } else {
                     // The flag ends at the notch, so it never runs off the bar's right edge.
                     Box(Modifier.width(maxWidth * at + Tokens.Space.xs).clearAndSetSemantics {}, contentAlignment = Alignment.CenterEnd) {
-                        Text(protect.label, style = PersonaTheme.type.caption, color = caution.text, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        Text(protectLine.label, style = PersonaTheme.type.caption, color = caution.text, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
             }
         }
         Box(Modifier.fillMaxWidth().height(Tokens.Size.dotXL), contentAlignment = Alignment.CenterStart) {
-            JLinearProgress(used, tone = tone)
+            JLinearProgress(usedFraction, tone = tone)
             BoxWithConstraints(Modifier.fillMaxWidth().height(Tokens.Size.dotXL)) {
-                if (protect != null) {
-                    val at = protect.fraction.coerceIn(0f, 1f)
-                    if (protect.hatchStart) {
+                if (protectLine != null) {
+                    val at = protectLine.fraction
+                    if (protectLine.hatchStart) {
                         // The remaining reserve zone: from the left edge to the line.
                         Box(Modifier.width(maxWidth * at).height(Tokens.Space.xs).align(Alignment.CenterStart).hatched(caution.dot))
                     } else {
@@ -124,7 +131,7 @@ fun JUsageBar(used: Float, modifier: Modifier = Modifier, elapsed: Float? = null
                     }
                     Box(Modifier.offset(x = maxWidth * at - Tokens.Size.line).width(Tokens.Space.xxs).fillMaxHeight().clip(CircleShape).background(caution.dot))
                 }
-                if (elapsed != null) Box(Modifier.offset(x = maxWidth * elapsed.coerceIn(0f, 1f) - Tokens.Size.line).width(Tokens.Space.xxs).fillMaxHeight().clip(CircleShape).background(palette.ink2))
+                if (elapsedFraction != null) Box(Modifier.offset(x = maxWidth * elapsedFraction - Tokens.Size.line).width(Tokens.Space.xxs).fillMaxHeight().clip(CircleShape).background(palette.ink2))
             }
         }
     }

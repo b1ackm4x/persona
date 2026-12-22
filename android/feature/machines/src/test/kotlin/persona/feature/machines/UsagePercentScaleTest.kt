@@ -48,6 +48,37 @@ class UsagePercentScaleTest {
         assertEquals(100, displayedPercent(Double.NaN, UsagePercentScale.Remaining))
     }
 
+    @Test fun infiniteValuesClampToTheSameBoundsAsExtremes() {
+        // coerceIn maps +/-Infinity to the bounds (PositiveInfinity -> 100, NegativeInfinity -> 0), so the scales stay finite.
+        assertEquals(100.0, Double.POSITIVE_INFINITY.coerceIn(0.0, 100.0), 0.0)
+        assertEquals(0.0, Double.NEGATIVE_INFINITY.coerceIn(0.0, 100.0), 0.0)
+
+        assertEquals(100, displayedPercent(Double.POSITIVE_INFINITY, UsagePercentScale.Used))
+        assertEquals(0, displayedPercent(Double.POSITIVE_INFINITY, UsagePercentScale.Remaining))
+        assertEquals(0, displayedPercent(Double.NEGATIVE_INFINITY, UsagePercentScale.Used))
+        assertEquals(100, displayedPercent(Double.NEGATIVE_INFINITY, UsagePercentScale.Remaining))
+
+        assertEquals(1.0f, barFillFraction(Double.POSITIVE_INFINITY, UsagePercentScale.Used), 1e-6f)
+        assertEquals(0.0f, barFillFraction(Double.POSITIVE_INFINITY, UsagePercentScale.Remaining), 1e-6f)
+        assertEquals(0.0f, barFillFraction(Double.NEGATIVE_INFINITY, UsagePercentScale.Used), 1e-6f)
+        assertEquals(1.0f, barFillFraction(Double.NEGATIVE_INFINITY, UsagePercentScale.Remaining), 1e-6f)
+
+        assertEquals(1.0f, barElapsedFraction(Double.POSITIVE_INFINITY, UsagePercentScale.Used)!!, 1e-6f)
+        assertEquals(0.0f, barElapsedFraction(Double.POSITIVE_INFINITY, UsagePercentScale.Remaining)!!, 1e-6f)
+        assertEquals(0.0f, barElapsedFraction(Double.NEGATIVE_INFINITY, UsagePercentScale.Used)!!, 1e-6f)
+        assertEquals(1.0f, barElapsedFraction(Double.NEGATIVE_INFINITY, UsagePercentScale.Remaining)!!, 1e-6f)
+
+        assertEquals(1.0f, protectBarFraction(Double.POSITIVE_INFINITY, UsagePercentScale.Used), 1e-6f)
+        assertEquals(0.0f, protectBarFraction(Double.POSITIVE_INFINITY, UsagePercentScale.Remaining), 1e-6f)
+        assertEquals(0.0f, protectBarFraction(Double.NEGATIVE_INFINITY, UsagePercentScale.Used), 1e-6f)
+        assertEquals(1.0f, protectBarFraction(Double.NEGATIVE_INFINITY, UsagePercentScale.Remaining), 1e-6f)
+
+        assertEquals(100, protectDisplayPercent(Double.POSITIVE_INFINITY, UsagePercentScale.Used))
+        assertEquals(0, protectDisplayPercent(Double.POSITIVE_INFINITY, UsagePercentScale.Remaining))
+        assertEquals(0, protectDisplayPercent(Double.NEGATIVE_INFINITY, UsagePercentScale.Used))
+        assertEquals(100, protectDisplayPercent(Double.NEGATIVE_INFINITY, UsagePercentScale.Remaining))
+    }
+
     @Test fun usedAndRemainingAlwaysAddTo100() {
         listOf(0.0, 1.0, 25.0, 42.9, 50.0, 74.4, 99.9, 100.0, -5.0, 120.0, Double.NaN).forEach { value ->
             val used = displayedPercent(value, UsagePercentScale.Used)

@@ -49,6 +49,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import persona.core.designsystem.icons.PhIcon
@@ -73,7 +75,6 @@ data class GroupPosition(val first: Boolean, val last: Boolean) {
 }
 
 /** A section heading inside a page: plain text in every style, with an optional count and trailing action. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun JSectionHeader(
     title: String,
@@ -173,31 +174,53 @@ fun JSectionHeader(
         if (action != null) Row { action.invoke(this) }
     }
     if (wrapAction && overflowActions.isEmpty()) {
-        // A flow instead of the measured single row: the title and action share a line when they fit and wrap to separate
-        // lines on a narrow screen or with a long title, with no weighted child in an unconstrained flow measurement.
-        FlowRow(
+        // The title group is one atomic child, so a leading marker or count can never be split from the title by wrapping.
+        // When the title and action fit, the action hugs the row's right edge like the ordinary header; otherwise the action
+        // folds onto a second line. Measuring loose keeps the weighted title text safe while its max width stays bounded.
+        Layout(
             modifier = headerModifier(),
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            leadingContent()
-            Text(
-                title,
-                style = titleStyle,
-                color = titleColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            count?.let {
-                if (capsuleTone == null) Text("$it", style = PersonaTheme.type.micro, color = palette.ink3)
-                else {
-                    Text("$it", style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold), color = capsuleTone.text, maxLines = 1,
-                        modifier = Modifier.clip(CircleShape).background(capsuleTone.tint)
-                            .padding(horizontal = SectionHeaderTokens.countPadding, vertical = SectionHeaderTokens.countPaddingVertical))
+            content = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    leadingContent()
+                    titleGroup(false)
+                }
+                if (trailing != null || action != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ordinaryActions(leadingSpacer = false)
+                    }
+                }
+            },
+        ) { measurables, constraints ->
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val titlePlaceable = measurables[0].measure(loose)
+            val actionPlaceable = measurables.getOrNull(1)?.measure(loose)
+            val gapPx = Tokens.Space.s.roundToPx()
+            val rowGapPx = Tokens.Space.xs.roundToPx()
+            if (actionPlaceable == null) {
+                val width = constraints.constrainWidth(titlePlaceable.width)
+                val height = constraints.constrainHeight(titlePlaceable.height)
+                layout(width, height) {
+                    titlePlaceable.placeRelative(0, (height - titlePlaceable.height) / 2)
+                }
+            } else {
+                val maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth
+                else titlePlaceable.width + gapPx + actionPlaceable.width
+                if (titlePlaceable.width + gapPx + actionPlaceable.width <= maxWidth) {
+                    val width = constraints.constrainWidth(maxWidth)
+                    val height = constraints.constrainHeight(maxOf(titlePlaceable.height, actionPlaceable.height))
+                    layout(width, height) {
+                        titlePlaceable.placeRelative(0, (height - titlePlaceable.height) / 2)
+                        actionPlaceable.placeRelative(width - actionPlaceable.width, (height - actionPlaceable.height) / 2)
+                    }
+                } else {
+                    val width = constraints.constrainWidth(maxOf(titlePlaceable.width, actionPlaceable.width))
+                    val height = constraints.constrainHeight(titlePlaceable.height + rowGapPx + actionPlaceable.height)
+                    layout(width, height) {
+                        titlePlaceable.placeRelative(0, 0)
+                        actionPlaceable.placeRelative(0, titlePlaceable.height + rowGapPx)
+                    }
                 }
             }
-            ordinaryActions(leadingSpacer = false)
         }
         return
     }

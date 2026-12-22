@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
@@ -128,5 +129,38 @@ class UsageScaleToggleUiTest {
         assertTrue(rule.onAllNodesWithText(ahead).fetchSemanticsNodes().isNotEmpty())
         assertTrue(rule.onAllNodesWithText(behind).fetchSemanticsNodes().isNotEmpty())
         assertTrue(rule.onAllNodesWithText(resetIn).fetchSemanticsNodes().size >= 2)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test fun protectionFlagFlipsFromProtect98ToProtect2InRemaining() {
+        val accounts = listOf(account("a", "claude", "Claude", UsageWindow("5h", 300, 42.0, protectPercent = 98.0)))
+        val remainingLabel = rule.activity.getString(R.string.machines_usage_scale_remaining)
+
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                Box(Modifier.width(360.dp).height(2400.dp).background(PersonaTheme.palette.background)) {
+                    val (scale, setScale) = rememberUsagePercentScale()
+                    LazyColumn { usageWindows(accounts, now, scale = scale, onScale = setScale) }
+                }
+            }
+        }
+
+        // The flag's own text is cleared from the merged tree so the bar is announced once via its content description;
+        // check the merged label and the real rendered text in the unmerged tree.
+        rule.onNodeWithContentDescription("Protect 98%").assertExists()
+        rule.onNodeWithText("Protect 98%", useUnmergedTree = true).assertExists()
+
+        rule.onNodeWithText(remainingLabel).performClick()
+        rule.waitForIdle()
+
+        rule.onNodeWithContentDescription("Protect 2%").assertExists()
+        rule.onNodeWithText("Protect 2%", useUnmergedTree = true).assertExists()
+        rule.onNodeWithContentDescription("Protect 98%").assertDoesNotExist()
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test fun bogusStoredScaleValueFallsBackToUsed() {
+        prefs.edit().putString("percent_scale", "bogus").apply()
+        assertEquals(UsagePercentScale.Used, readUsagePercentScale(rule.activity.applicationContext))
     }
 }
