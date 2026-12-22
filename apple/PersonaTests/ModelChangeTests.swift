@@ -302,6 +302,20 @@ struct ModelChangeTests {
         #expect(bareModel("deepseek-v3") == "deepseek-v3", "a version in the name is not Bedrock's suffix")
     }
 
+    @Test func bareModelStripsCalendarValidSixDigitSnapshotsButKeepsInvalidOnes() {
+        #expect(bareModel("glm-5-4-261123") == "glm-5-4")
+        #expect(bareModel("glm-5-4-261123-1") == "glm-5-4")
+        #expect(bareModel("glm-5-4-261123[1m]") == "glm-5-4[1m]")
+        #expect(bareModel("claude-sonnet-4-5-20250929") == "claude-sonnet-4-5")
+        #expect(bareModel("model-240229") == "model", "240229 is a leap-day date")
+        #expect(bareModel("model-260229") == "model-260229", "2026 is not a leap year")
+        #expect(bareModel("model-260431") == "model-260431", "April has 30 days")
+        #expect(bareModel("model-261301") == "model-261301", "month 13 is invalid")
+        #expect(bareModel("model-128000") == "model-128000", "year 12 is outside 2020-2099")
+        #expect(bareModel("model-010101") == "model-010101", "year 01 is outside 2020-2099")
+        #expect(bareModel("model-261123-123") == "model-261123-123", "a three-digit build counter is not a build suffix")
+    }
+
     @Test func friendlyNamesMatchTheWeb() {
         #expect(replyModelName(Self.opus) == "Opus 5.5")
         #expect(replyModelName(Self.sonnet) == "Sonnet 4.5")

@@ -26,6 +26,16 @@ func TestUsageModelKey(t *testing.T) {
 		"claude-opus-5-5-20260101[1m]":                           "claude-opus-5-5[1m]",
 		"deepseek-v3":                                            "deepseek-v3", // a version in the name is the model's
 		"gpt-6.1-sol":                                            "gpt-6.1-sol",
+		"glm-5-4-261123":                                         "glm-5-4",
+		"glm-5-4-261123-1":                                       "glm-5-4",
+		"glm-5-4-261123[1m]":                                     "glm-5-4[1m]",
+		"model-240229":                                           "model",
+		"model-260229":                                           "model-260229", // 2026 is not a leap year
+		"model-260431":                                           "model-260431", // April has 30 days
+		"model-261301":                                           "model-261301", // month 13
+		"model-128000":                                           "model-128000", // yy 12 is outside 2020-2099
+		"model-010101":                                           "model-010101", // yy 01 is outside 2020-2099
+		"model-261123-123":                                       "model-261123-123", // build counter is 3 digits
 		"":                                                       "",
 		" gpt-5.5-codex ":                                        "gpt-5.5-codex",
 	} {

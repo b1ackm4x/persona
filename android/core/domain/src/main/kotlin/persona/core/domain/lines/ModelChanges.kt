@@ -51,9 +51,48 @@ object ModelChanges {
         s = s.replace(bedrock, "")
         s = s.replace(vertex, "")
         s = s.replace(bedrockVersion, "")
-        s = s.replace(snapshot, "")
+        s = cutBareSnapshotDate(s)
         return s.ifEmpty { trimmed }
     }
+
+    /** Strip a trailing snapshot date before an optional trailing "[...]" marker, keeping that marker and the
+     *  id's case and version hyphens. Accepts 8-digit dates and calendar-valid 6-digit YYMMDD stamps, with an
+     *  optional 1-2 digit build counter. */
+    private fun cutBareSnapshotDate(s: String): String {
+        val window = bracketTailRe.find(s)
+        if (window == null) return cutSnapshotStamp(s)
+        return cutSnapshotStamp(s.substring(0, window.range.first)) + s.substring(window.range.first)
+    }
+
+    private fun cutSnapshotStamp(s: String): String {
+        val i = s.lastIndexOf('-')
+        if (i <= 0) return s
+        val tail = s.substring(i + 1)
+        if (tail.length <= 2 && isAsciiDigits(tail)) {
+            val j = s.lastIndexOf('-', i - 1)
+            if (j > 0) {
+                val date = s.substring(j + 1, i)
+                if ((date.length == 8 && isAsciiDigits(date)) ||
+                    (date.length == 6 && isValidSixDigitDate(date))
+                ) return s.substring(0, j)
+            }
+        }
+        if (tail.length == 8 && isAsciiDigits(tail)) return s.substring(0, i)
+        if (tail.length == 6 && isValidSixDigitDate(tail)) return s.substring(0, i)
+        return s
+    }
+
+    private fun isValidSixDigitDate(d: String): Boolean {
+        if (d.length != 6 || !isAsciiDigits(d)) return false
+        val yy = d.substring(0, 2).toInt()
+        val mm = d.substring(2, 4).toInt()
+        val dd = d.substring(4, 6).toInt()
+        if (yy < 20 || yy > 99 || mm < 1 || mm > 12 || dd < 1) return false
+        val days = intArrayOf(31, if (yy % 4 == 0) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        return dd <= days[mm - 1]
+    }
+
+    private fun isAsciiDigits(part: String): Boolean = part.isNotEmpty() && part.all { it in '0'..'9' }
 
     /** Claude's id as its family and version ("claude-sonnet-4-5" is "sonnet 4.5", "[1m]" "… 1M"); any other id as it is. */
     fun claudeShort(id: String): String {
@@ -470,6 +509,6 @@ object ModelChanges {
     private val vertex = Regex("""@[^@]*$""")
     // only with the colon: "deepseek-v3" is a model
     private val bedrockVersion = Regex("""-v\d+:\d+(?=(?:\[[^\]]*])?$)""", RegexOption.IGNORE_CASE)
-    private val snapshot = Regex("""-\d{8}(?=(?:\[[^\]]*])?$)""")
+    private val bracketTailRe = Regex("""\[[^\]]*]$""")
     private val claudeId = Regex("""^claude-([a-z]+)((?:-\d{1,2})*)(?:-\d{8})?(\[1m])?$""", RegexOption.IGNORE_CASE)
 }

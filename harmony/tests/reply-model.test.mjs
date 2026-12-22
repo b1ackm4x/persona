@@ -77,6 +77,17 @@ test('compare only since the last unexplained change, preserve exact upstream id
   assert.equal(render([say(1,'seed')],{model_pick:{model:'other'}}).labels[0].mismatch,false);
 });
 
+test('a 6-digit snapshot and hyphenated version are the picked model, with no mismatch warning', () => {
+  assert.equal(modelDisplayName('glm-5-4-261123'), 'GLM 5.4');
+  assert.equal(sameModelId('glm-5.4', 'glm-5-4-261123'), true);
+  assert.equal(sameModelId('glm-5.4', 'glm-5-3-261123'), false);
+  const matched = render([ask(1), say(2, 'glm-5-4-261123')], { requested_model: 'glm-5.4' });
+  assert.equal(matched.labels[0].mismatch, false);
+  assert.equal(matched.labels[0].answered, 'glm-5-4-261123');
+  const drifted = render([ask(1), say(2, 'glm-5-3-261123')], { requested_model: 'glm-5.4' });
+  assert.equal(drifted.labels[0].mismatch, true);
+});
+
 test('older hubs keep their /model command and notice, and a non-system notice cannot forge a switch', () => {
   const cmd={...ask(1),text:'/model opus'}, old=sw(2,undefined);
   const {rows, labels}=render([cmd,old,ask(3),say(4,'opus')]);

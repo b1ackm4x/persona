@@ -17,7 +17,6 @@ object ModelNames {
         RegexOption.IGNORE_CASE,
     )
     private val bedrockVersionRe = Regex("""-v\d+:\d+$""")
-    private val snapshotDateRe = Regex("""-\d{8}(?:-\d{1,2})?$""")
     private val whitespaceRe = Regex("""\s+""")
     private val lowerWordRe = Regex("""^[a-z0-9.]+$""")
     private val sepRe = Regex("""[-_:]+""")
@@ -65,7 +64,7 @@ object ModelNames {
             }
         }
         if (base.lowercase(Locale.ROOT) != base) return base
-        return base.split(sepRe).filter(String::isNotEmpty).joinToString(" ", transform = ::word)
+        return joinVersionDashes(base).split(sepRe).filter(String::isNotEmpty).joinToString(" ", transform = ::word)
     }
 
     /**
@@ -126,7 +125,7 @@ object ModelNames {
     private fun key(id: String?): String {
         val s = clean(id)
         if (s.isEmpty() || placeholder(s)) return ""
-        return joined(core(s).lowercase(Locale.ROOT), spaceOrUnderscoreRe)
+        return joinVersionDashes(joined(core(s).lowercase(Locale.ROOT), spaceOrUnderscoreRe))
     }
 
     private fun named(id: String?): String = joined(display(id).lowercase(Locale.ROOT), nameJoinSepRe)
@@ -144,8 +143,67 @@ object ModelNames {
         val vertex = s.lastIndexOf('@')
         if (vertex > 0) s = s.substring(0, vertex)
         s = bedrockVersionRe.replace(s, "")
-        return snapshotDateRe.replace(s) { m -> if (m.range.first > 0) "" else m.value }
+        return cutDate(s)
     }
+
+    /**
+     * Join maximal runs of short numeric hyphen segments as dotted versions (`"5-4"` -> `"5.4"`). A run with a long
+     * or leading-zero segment (`"2024-11-20"`, `"08-06"`) stays hyphenated. Display and comparison only.
+     */
+    private fun joinVersionDashes(s: String): String {
+        val parts = s.split('-')
+        fun short(p: String): Boolean =
+            (p.length == 1 && p[0] in '0'..'9') ||
+                (p.length == 2 && p[0] != '0' && p.all { it in '0'..'9' })
+        val chunks = mutableListOf<String>()
+        var i = 0
+        while (i < parts.size) {
+            if (!isAsciiDigits(parts[i])) {
+                chunks.add(parts[i])
+                i += 1
+                continue
+            }
+            var j = i
+            while (j + 1 < parts.size && isAsciiDigits(parts[j + 1])) j += 1
+            val run = parts.subList(i, j + 1)
+            val merged = run.size >= 2 && run.all { p -> short(p) }
+            chunks.add(if (merged) run.joinToString(".") else run.joinToString("-"))
+            i = j + 1
+        }
+        return chunks.joinToString("-")
+    }
+
+    /** Drop a trailing `-YYYYMMDD` / `-YYYYMMDD-N`, or a calendar-valid `-YYMMDD` / `-YYMMDD-N` (N 1-2 digits). */
+    private fun cutDate(s: String): String {
+        val i = s.lastIndexOf('-')
+        if (i <= 0) return s
+        val tail = s.substring(i + 1)
+        if (tail.length <= 2 && isAsciiDigits(tail)) {
+            val j = s.lastIndexOf('-', i - 1)
+            if (j > 0) {
+                val date = s.substring(j + 1, i)
+                if ((date.length == 8 && isAsciiDigits(date)) ||
+                    (date.length == 6 && isValidSixDigitDate(date))
+                ) return s.substring(0, j)
+            }
+        }
+        if (tail.length == 8 && isAsciiDigits(tail)) return s.substring(0, i)
+        if (tail.length == 6 && isValidSixDigitDate(tail)) return s.substring(0, i)
+        return s
+    }
+
+    /** Whether six digits name a real 2020-2099 Gregorian date (February has 29 in a leap year). */
+    private fun isValidSixDigitDate(d: String): Boolean {
+        if (d.length != 6 || !isAsciiDigits(d)) return false
+        val yy = d.substring(0, 2).toInt()
+        val mm = d.substring(2, 4).toInt()
+        val dd = d.substring(4, 6).toInt()
+        if (yy < 20 || yy > 99 || mm < 1 || mm > 12 || dd < 1) return false
+        val days = intArrayOf(31, if (yy % 4 == 0) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        return dd <= days[mm - 1]
+    }
+
+    private fun isAsciiDigits(s: String): Boolean = s.isNotEmpty() && s.all { it in '0'..'9' }
 
     private fun cutWindow(s: String): Pair<String, String> {
         val m = cutWindowRe.matchEntire(s) ?: return s to ""
@@ -162,7 +220,9 @@ object ModelNames {
         if (l in tiers) return cap(l)
         if (!l.startsWith("claude-")) return null
         val parts = l.removePrefix("claude-").split('-')
-        fun versions(xs: List<String>) = xs.all { oneOrTwoDigitsRe.matches(it) }
+        // A version part may be hyphen segments ("5-5") or a dotted group ("5.5"); each dot sub-part is 1-2 digits.
+        fun versionPart(p: String) = p.isNotEmpty() && p.split(".").all { oneOrTwoDigitsRe.matches(it) }
+        fun versions(xs: List<String>) = xs.all(::versionPart)
         if (parts[0] in tiers && versions(parts.drop(1))) {
             val ver = parts.drop(1).joinToString(".")
             return if (ver.isEmpty()) cap(parts[0]) else "${cap(parts[0])} $ver"
@@ -177,7 +237,7 @@ object ModelNames {
     private fun gpt(s: String): String? {
         val l = s.lowercase(Locale.ROOT)
         if (!l.startsWith("gpt-")) return null
-        val parts = l.removePrefix("gpt-").split('-')
+        val parts = joinVersionDashes(l.removePrefix("gpt-")).split('-')
         if (parts.isEmpty() || parts.any(String::isEmpty)) return null
         return "GPT-" + parts.mapIndexed { i, p -> if (i > 0) cap(p) else p }.joinToString(" ")
     }

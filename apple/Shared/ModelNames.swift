@@ -25,7 +25,7 @@ nonisolated enum ModelNames {
             }.joined(separator: " ")
         }
         if base.lowercased() != base { return base }
-        return base.split(whereSeparator: { "-_:".contains($0) }).map { word(String($0)) }.joined(separator: " ")
+        return joinVersionDashes(base).split(whereSeparator: { "-_:".contains($0) }).map { word(String($0)) }.joined(separator: " ")
     }
 
     /// The context window a trailing size marker names, in capitals ("[1m]" → "1M", "(1M context)" → "1M"); "" when none.
@@ -169,7 +169,7 @@ nonisolated enum ModelNames {
     private static func key(_ id: String?) -> String {
         let s = cleanRef(id)
         if s.isEmpty || placeholder(s) { return "" }
-        return joined(core(s).lowercased(), includeHyphen: false)
+        return joinVersionDashes(joined(core(s).lowercased(), includeHyphen: false))
     }
 
     private static func named(_ id: String?) -> String {
@@ -241,23 +241,75 @@ nonisolated enum ModelNames {
         return String(s[..<vRange.lowerBound])
     }
 
-    private static func cutDate(_ s: String) -> String {
-        if let lastDash = s.lastIndex(of: "-"), lastDash > s.startIndex {
-            let tail = s[s.index(after: lastDash)...]
-            if tail.count <= 2, isASCIIDigits(tail) {
-                let prefix = s[..<lastDash]
-                if let prevDash = prefix.lastIndex(of: "-"), prevDash > prefix.startIndex {
-                    let datePart = prefix[prefix.index(after: prevDash)...]
-                    if datePart.count == 8, isASCIIDigits(datePart) {
-                        return String(prefix[..<prevDash])
-                    }
+    /// Drop a trailing "-YYYYMMDD" / "-YYYYMMDD-N", or a calendar-valid "-YYMMDD" / "-YYMMDD-N" (N 1-2 digits).
+    /// Internal so the case-preserving `bareModel` in TurnUsage reuses the exact same rule.
+    static func cutDate(_ s: String) -> String {
+        guard let lastDash = s.lastIndex(of: "-"), lastDash > s.startIndex else { return s }
+        let tail = String(s[s.index(after: lastDash)...])
+        if tail.count <= 2, isASCIIDigits(tail) {
+            let prefix = s[..<lastDash]
+            if let prevDash = prefix.lastIndex(of: "-"), prevDash > prefix.startIndex {
+                let datePart = String(prefix[prefix.index(after: prevDash)..<lastDash])
+                if datePart.count == 8, isASCIIDigits(datePart) {
+                    return String(prefix[..<prevDash])
+                }
+                if datePart.count == 6, isValidSixDigitDate(datePart) {
+                    return String(prefix[..<prevDash])
                 }
             }
-            if tail.count == 8, isASCIIDigits(tail) {
-                return String(s[..<lastDash])
-            }
+        }
+        if tail.count == 8, isASCIIDigits(tail) {
+            return String(s[..<lastDash])
+        }
+        if tail.count == 6, isValidSixDigitDate(tail) {
+            return String(s[..<lastDash])
         }
         return s
+    }
+
+    /// Whether six digits name a real 2020-2099 Gregorian date (February has 29 in a leap year).
+    static func isValidSixDigitDate(_ d: String) -> Bool {
+        let b = Array(d.utf8)
+        guard b.count == 6, b.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else { return false }
+        let n = { (i: Int) -> Int in Int(b[i] - UInt8(ascii: "0")) }
+        let yy = n(0) * 10 + n(1)
+        let mm = n(2) * 10 + n(3)
+        let dd = n(4) * 10 + n(5)
+        guard (20...99).contains(yy), (1...12).contains(mm), dd >= 1 else { return false }
+        var days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        if mm == 2, yy % 4 == 0 { days[1] = 29 }
+        return dd <= days[mm - 1]
+    }
+
+    /// Join maximal runs of short numeric hyphen segments as dotted versions ("5-4" → "5.4"). A run with a long or
+    /// leading-zero segment ("2024-11-20", "08-06") stays hyphenated. Display and comparison only.
+    static func joinVersionDashes(_ s: String) -> String {
+        let parts = s.components(separatedBy: "-")
+        func short(_ p: String) -> Bool {
+            let b = Array(p.utf8)
+            if b.count == 1 { return b[0] >= UInt8(ascii: "0") && b[0] <= UInt8(ascii: "9") }
+            if b.count == 2 {
+                return b[0] != UInt8(ascii: "0")
+                    && b[1] >= UInt8(ascii: "0") && b[1] <= UInt8(ascii: "9")
+            }
+            return false
+        }
+        var chunks: [String] = []
+        var i = 0
+        while i < parts.count {
+            if !isASCIIDigits(parts[i]) {
+                chunks.append(parts[i])
+                i += 1
+                continue
+            }
+            var j = i
+            while j + 1 < parts.count, isASCIIDigits(parts[j + 1]) { j += 1 }
+            let run = Array(parts[i...j])
+            let merged = run.count >= 2 && run.allSatisfy(short)
+            chunks.append(merged ? run.joined(separator: ".") : run.joined(separator: "-"))
+            i = j + 1
+        }
+        return chunks.joined(separator: "-")
     }
 
     private static func withoutANSI(_ s: String) -> String {
@@ -290,9 +342,14 @@ nonisolated enum ModelNames {
         if tiers.contains(l) { return cap(l) }
         guard l.hasPrefix("claude-") else { return nil }
         let parts = l.dropFirst("claude-".count).split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-        let isVersionParts: (ArraySlice<String>) -> Bool = { xs in
-            xs.allSatisfy { !$0.isEmpty && $0.count <= 2 && isASCIIDigits($0) }
+        // A version part may be hyphen segments ("5-5") or a dotted group ("5.5"); each dot sub-part is 1-2 digits.
+        let isVersionPart: (String) -> Bool = { p in
+            !p.isEmpty && p.split(separator: ".").allSatisfy { sub in
+                let t = String(sub)
+                return !t.isEmpty && t.count <= 2 && isASCIIDigits(t)
+            }
         }
+        let isVersionParts: (ArraySlice<String>) -> Bool = { xs in xs.allSatisfy(isVersionPart) }
         if let first = parts.first, tiers.contains(first), isVersionParts(parts.dropFirst()) {
             return [cap(first), parts.dropFirst().joined(separator: ".")].filter { !$0.isEmpty }.joined(separator: " ")
         }
@@ -305,7 +362,7 @@ nonisolated enum ModelNames {
     private static func gpt(_ s: String) -> String? {
         let l = s.lowercased()
         guard l.hasPrefix("gpt-") else { return nil }
-        let parts = l.dropFirst(4).split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        let parts = joinVersionDashes(String(l.dropFirst(4))).split(separator: "-", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, !parts.contains(where: \.isEmpty) else { return nil }
         return "GPT-" + parts.enumerated().map { $0.offset == 0 ? $0.element : cap($0.element) }.joined(separator: " ")
     }

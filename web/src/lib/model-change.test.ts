@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bareModel, effectiveRequestedModel, markModelChanges, modelIdentity, replyModel, replyModelName, resolveAgyEffortVariant } from "./model-change";
+import { bareModel, effectiveRequestedModel, markModelChanges, markReplyModels, modelIdentity, replyModel, replyModelName, resolveAgyEffortVariant } from "./model-change";
 import { chatLines, type ChatLine } from "./turns";
 import type { Item } from "./types";
 
@@ -48,7 +48,38 @@ describe("bareModel", () => {
     ["claude-opus-5-5-20260101[1m]", "claude-opus-5-5[1m]"],
     ["deepseek-v3", "deepseek-v3"], // a version in the name is the model's, not Bedrock's suffix
     ["gpt-6.1-sol", "gpt-6.1-sol"],
+    ["glm-5-4-261123", "glm-5-4"], // calendar-valid 6-digit snapshot
+    ["glm-5-4-261123-1", "glm-5-4"], // with a build counter
+    ["glm-5-4-261123[1m]", "glm-5-4[1m]"], // the window marker stays
+    ["model-240229", "model"], // leap-day date
+    ["model-260229", "model-260229"], // 2026 is not a leap year
+    ["model-260431", "model-260431"], // April has 30 days
+    ["model-261301", "model-261301"], // month 13 is invalid
+    ["model-128000", "model-128000"], // year outside 2020-2099
+    ["model-010101", "model-010101"], // year outside 2020-2099
+    ["model-261123-123", "model-261123-123"], // build counter longer than two digits
   ])("%s → %s", (id, bare) => expect(bareModel(id)).toBe(bare));
+});
+
+describe("markReplyModels snapshot and hyphenated-version equivalence", () => {
+  const replyModelOf = (asked: string, answered: string) => {
+    const lines = markReplyModels(chatLines([user(1, "hi"), said(2, answered)]), { asked });
+    const segment = lines.find((line) => line.kind === "segment");
+    if (!segment || segment.kind !== "segment") return undefined;
+    return segment.seg.replyModel;
+  };
+
+  it("names the answer GLM 5.4 and shows no mismatch when the snapshot spelling answers the dotted pick", () => {
+    expect(replyModelName("glm-5-4-261123")).toBe("GLM 5.4");
+    const rm = replyModelOf("glm-5.4", "glm-5-4-261123");
+    expect(rm?.answered).toBe("glm-5-4-261123"); // the raw upstream id stays on the label
+    expect(rm?.picked).toBe("glm-5.4");
+    expect(rm?.off).toBeFalsy();
+  });
+
+  it("still warns when a different minor version answers", () => {
+    expect(replyModelOf("glm-5.4", "glm-5-3-261123")?.off).toBe(true);
+  });
 });
 
 describe("modelIdentity", () => {

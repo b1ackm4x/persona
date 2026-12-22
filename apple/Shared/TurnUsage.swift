@@ -769,7 +769,6 @@ final class PriceBook: @unchecked Sendable {
 nonisolated private let bareAnthropicRegex = try! NSRegularExpression(pattern: #"^(?:[a-z]+\.)?anthropic\."#, options: .caseInsensitive)
 nonisolated private let bareVertexRegex = try! NSRegularExpression(pattern: #"@[^@]*$"#)
 nonisolated private let bareBedrockVersionRegex = try! NSRegularExpression(pattern: #"-v\d+:\d+(?=(?:\[[^\]]*])?$)"#, options: .caseInsensitive)
-nonisolated private let bareDateRegex = try! NSRegularExpression(pattern: #"-\d{8}(?=(?:\[[^\]]*])?$)"#)
 
 /// A model id without the gateway prefix or the snapshot date, as the web compares it.
 nonisolated func bareModel(_ id: String) -> String {
@@ -778,8 +777,18 @@ nonisolated func bareModel(_ id: String) -> String {
     s = replace(s, bareAnthropicRegex)
     s = replace(s, bareVertexRegex)
     s = replace(s, bareBedrockVersionRegex)
-    s = replace(s, bareDateRegex)
+    s = bareCutDateKeepingWindow(s)
     return s.isEmpty ? trimmed : s
+}
+
+/// The shared calendar-validated snapshot-date cut, keeping a trailing "[...]" context marker in place. The marker
+/// is the same shape the other clients split on: a final "[" with no other "]" before the closing "]".
+nonisolated private func bareCutDateKeepingWindow(_ s: String) -> String {
+    if s.hasSuffix("]"), let open = s.lastIndex(of: "["),
+       !s[s.index(after: open)...].dropLast().contains("]") {
+        return ModelNames.cutDate(String(s[..<open])) + String(s[open...])
+    }
+    return ModelNames.cutDate(s)
 }
 
 /// How a reply's model is named for people (#26534, `ModelNames.displayName`): "claude-opus-5-5" is "Opus 5.5",

@@ -20,7 +20,7 @@ export function modelDisplayName(id: string | undefined): string {
   // a name, not an id (ids have no spaces): its lower-case words as a name's ("seed Lite" → "Seed Lite")
   if (/\s/.test(base)) return base.split(/\s+/).map((w) => (/^[a-z0-9.]+$/.test(w) ? word(w) : w)).join(" ");
   if (base.toLowerCase() !== base) return base;
-  return base.split(/[-_:]+/).filter(Boolean).map(word).join(" ");
+  return joinVersionDashes(base).split(/[-_:]+/).filter(Boolean).map(word).join(" ");
 }
 
 /** The context window a trailing size marker names, in capitals ("[1m]" → "1M", a name's "(1M context)" → "1M"); ""
@@ -59,12 +59,63 @@ export function sameModelId(picked: string | undefined, answered: string | undef
 
 function key(id: string | undefined): string {
   const s = cleanModelRef(id);
-  return !s || placeholder(s) ? "" : joined(core(s).toLowerCase(), /[\s_]+/);
+  return !s || placeholder(s) ? "" : joinVersionDashes(joined(core(s).toLowerCase(), /[\s_]+/));
 }
 
 const named = (id: string | undefined) => joined(modelDisplayName(id).toLowerCase(), /[\s_-]+/);
 
 const joined = (s: string, seps: RegExp) => s.split(seps).filter(Boolean).join("-");
+
+/** Join maximal runs of short numeric hyphen segments as dotted versions ("5-4" → "5.4"). A run stays hyphenated
+ *  when a segment is too long or has a leading zero (a snapshot date like "2024-11-20" or "08-06"). Display and
+ *  comparison only; request ids keep their raw hyphens. */
+export function joinVersionDashes(s: string): string {
+  const parts = s.split("-");
+  const short = (p: string) => /^[0-9]$/.test(p) || /^[1-9][0-9]$/.test(p);
+  const chunks: string[] = [];
+  for (let i = 0; i < parts.length; ) {
+    if (!/^[0-9]+$/.test(parts[i])) {
+      chunks.push(parts[i]);
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < parts.length && /^[0-9]+$/.test(parts[j + 1])) j += 1;
+    const run = parts.slice(i, j + 1);
+    chunks.push(run.length >= 2 && run.every(short) ? run.join(".") : run.join("-"));
+    i = j + 1;
+  }
+  return chunks.join("-");
+}
+
+/** A six-digit YYMMDD stamp is a snapshot date only when it is a real 2020-2099 calendar date. */
+function isValidSixDigitDate(d: string): boolean {
+  if (!/^[0-9]{6}$/.test(d)) return false;
+  const yy = Number(d.slice(0, 2));
+  const mm = Number(d.slice(2, 4));
+  const dd = Number(d.slice(4, 6));
+  if (yy < 20 || yy > 99 || mm < 1 || mm > 12 || dd < 1) return false;
+  const days = [31, yy % 4 === 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mm - 1];
+  return dd <= days;
+}
+
+/** Drop a trailing "-YYYYMMDD" / "-YYYYMMDD-N", or a calendar-valid "-YYMMDD" / "-YYMMDD-N" (N 1-2 digits),
+ *  when something non-empty precedes the date's dash. Numeric ids that fail the calendar check stay. */
+export function cutSnapshotDate(s: string): string {
+  const dash = s.lastIndexOf("-");
+  if (dash <= 0) return s;
+  const tail = s.slice(dash + 1);
+  if (/^[0-9]{1,2}$/.test(tail)) {
+    const prev = s.lastIndexOf("-", dash - 1);
+    if (prev > 0) {
+      const date = s.slice(prev + 1, dash);
+      if (/^[0-9]{8}$/.test(date) || (/^[0-9]{6}$/.test(date) && isValidSixDigitDate(date))) return s.slice(0, prev);
+    }
+  }
+  if (/^[0-9]{8}$/.test(tail)) return s.slice(0, dash);
+  if (/^[0-9]{6}$/.test(tail) && isValidSixDigitDate(tail)) return s.slice(0, dash);
+  return s;
+}
 
 function core(id: string): string {
   let s = cutWindow(id)[0];
@@ -75,7 +126,7 @@ function core(id: string): string {
   const vertex = s.lastIndexOf("@");
   if (vertex > 0) s = s.slice(0, vertex);
   s = s.replace(/-v\d+:\d+$/, "");
-  return s.replace(/-\d{8}(?:-\d{1,2})?$/, (m, offset: number) => (offset > 0 ? "" : m));
+  return cutSnapshotDate(s);
 }
 
 function cutWindow(s: string): [string, string] {
@@ -91,7 +142,9 @@ function claude(s: string): string | undefined {
   if (TIERS.has(l)) return cap(l);
   if (!l.startsWith("claude-")) return undefined;
   const parts = l.slice("claude-".length).split("-");
-  const versions = (xs: string[]) => xs.every((p) => /^\d{1,2}$/.test(p));
+  // A version part may be hyphen segments ("5-5") or a dotted group ("5.5"); every dot sub-part is 1-2 digits.
+  const versionPart = (p: string) => p.length > 0 && p.split(".").every((sub) => /^\d{1,2}$/.test(sub));
+  const versions = (xs: string[]) => xs.every(versionPart);
   if (TIERS.has(parts[0]) && versions(parts.slice(1))) return [cap(parts[0]), parts.slice(1).join(".")].filter(Boolean).join(" ");
   const last = parts[parts.length - 1];
   if (parts.length > 1 && TIERS.has(last) && versions(parts.slice(0, -1))) return `${cap(last)} ${parts.slice(0, -1).join(".")}`;
@@ -101,7 +154,7 @@ function claude(s: string): string | undefined {
 function gpt(s: string): string | undefined {
   const l = s.toLowerCase();
   if (!l.startsWith("gpt-")) return undefined;
-  const parts = l.slice(4).split("-");
+  const parts = joinVersionDashes(l.slice(4)).split("-");
   if (!parts.length || parts.some((p) => !p)) return undefined;
   return `GPT-${parts.map((p, i) => (i ? cap(p) : p)).join(" ")}`;
 }

@@ -1,4 +1,4 @@
-import { modelDisplayName } from './ModelDisplay.ts';
+import { cutDate, modelDisplayName } from './ModelDisplay.ts';
 // Pure logic for Agent Engine Switch (`pending_switch`, `apply_switch`, `engine_history`),
 // `<persona-context kind="engine-switch" ...>` divider parsing, read-only stretch slicing,
 // and `ModelChangeDivider` exchange boundary analysis. Strict ArkTS compatible.
@@ -377,7 +377,10 @@ export function bareModel(raw: string): string {
   s = s.replace(/^(?:[a-z]+\.)?anthropic\./i, '');
   s = s.replace(/@[^@]*$/, '');
   s = s.replace(/-v\d+:\d+(?=(?:\[[^\]]*\])?$)/i, '');
-  s = s.replace(/-\d{8}(?=(?:\[[^\]]*\])?$)/, '');
+  // Calendar-valid 6-digit snapshots join the 8-digit rule; keep an optional trailing "[...]" marker.
+  const windowMatch = /\[[^\]]*\]$/.exec(s);
+  if (windowMatch) s = cutDate(s.slice(0, windowMatch.index)) + s.slice(windowMatch.index);
+  else s = cutDate(s);
   return s || trimmed;
 }
 

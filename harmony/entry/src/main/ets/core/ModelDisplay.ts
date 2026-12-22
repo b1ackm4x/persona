@@ -16,6 +16,79 @@ export function modelContextSize(raw: string): string {
   return match && match.index > 0 ? (match[1] || match[2]).toUpperCase() : '';
 }
 
+function isAsciiDigits(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
+// A six-digit YYMMDD stamp is a snapshot date only when it is a real 2020-2099 calendar date.
+function isValidSixDigitDate(value: string): boolean {
+  if (value.length !== 6 || !isAsciiDigits(value)) return false;
+  const yy = (value.charCodeAt(0) - 48) * 10 + (value.charCodeAt(1) - 48);
+  const mm = (value.charCodeAt(2) - 48) * 10 + (value.charCodeAt(3) - 48);
+  const dd = (value.charCodeAt(4) - 48) * 10 + (value.charCodeAt(5) - 48);
+  if (yy < 20 || yy > 99 || mm < 1 || mm > 12 || dd < 1) return false;
+  const days: number[] = [31, yy % 4 === 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return dd <= days[mm - 1];
+}
+
+// Drop a trailing "-YYYYMMDD" / "-YYYYMMDD-N", or a calendar-valid "-YYMMDD" / "-YYMMDD-N" (N 1-2 digits).
+export function cutDate(value: string): string {
+  const lastDash = value.lastIndexOf('-');
+  if (lastDash <= 0) return value;
+  const tail = value.slice(lastDash + 1);
+  if (tail.length <= 2 && isAsciiDigits(tail)) {
+    const prevDash = value.lastIndexOf('-', lastDash - 1);
+    if (prevDash > 0) {
+      const date = value.slice(prevDash + 1, lastDash);
+      if ((date.length === 8 && isAsciiDigits(date)) ||
+        (date.length === 6 && isValidSixDigitDate(date))) {
+        return value.slice(0, prevDash);
+      }
+    }
+  }
+  if (tail.length === 8 && isAsciiDigits(tail)) return value.slice(0, lastDash);
+  if (tail.length === 6 && isValidSixDigitDate(tail)) return value.slice(0, lastDash);
+  return value;
+}
+
+// Join maximal runs of short numeric hyphen segments as dotted versions ("5-4" -> "5.4"). A run with a long or
+// leading-zero segment ("2024-11-20", "08-06") stays hyphenated. Display and comparison only.
+export function joinVersionDashes(value: string): string {
+  const parts: string[] = value.split('-');
+  const short = (part: string): boolean => {
+    if (part.length === 1) return isAsciiDigits(part);
+    if (part.length === 2) return part.charAt(0) !== '0' && isAsciiDigits(part);
+    return false;
+  };
+  const chunks: string[] = [];
+  let i = 0;
+  while (i < parts.length) {
+    if (!isAsciiDigits(parts[i])) {
+      chunks.push(parts[i]);
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < parts.length && isAsciiDigits(parts[j + 1])) j += 1;
+    const run: string[] = parts.slice(i, j + 1);
+    let merged = run.length >= 2;
+    for (const segment of run) {
+      if (!short(segment)) {
+        merged = false;
+        break;
+      }
+    }
+    chunks.push(merged ? run.join('.') : run.join('-'));
+    i = j + 1;
+  }
+  return chunks.join('-');
+}
+
 function core(value: string): string {
   if (!value || (value.startsWith('<') && value.endsWith('>'))) return '';
   let name = value.replace(windowSuffix, '').trim().replace(/\/+$/, '');
@@ -23,7 +96,8 @@ function core(value: string): string {
   const vertex = name.lastIndexOf('@');
   if (vertex > 0) name = name.slice(0, vertex);
   name = name.replace(/-v\d+:\d+$/i, '');
-  return name.replace(/-\d{8}(?:-\d{1,2})?$/, '') || name;
+  const cut = cutDate(name);
+  return cut || name;
 }
 
 function upperFirst(value: string): string {
@@ -39,12 +113,17 @@ function word(value: string): string {
   return upperFirst(value);
 }
 
+function isVersionPart(part: string): boolean {
+  if (!part) return false;
+  return part.split('.').every((sub: string) => /^\d{1,2}$/.test(sub));
+}
+
 function claudeName(value: string): string {
   if (tiers.includes(value)) return upperFirst(value);
   if (!value.startsWith('claude-')) return '';
   const parts = value.slice(7).split('-');
   const tier = tiers.includes(parts[0]) ? parts.shift() : parts.pop();
-  if (!tier || !tiers.includes(tier) || !parts.every((p: string) => /^\d{1,2}$/.test(p))) return '';
+  if (!tier || !tiers.includes(tier) || !parts.every((p: string) => isVersionPart(p))) return '';
   return (upperFirst(tier) + ' ' + parts.join('.')).trim();
 }
 
@@ -53,12 +132,12 @@ function friendly(name: string): string {
   const claude = claudeName(low);
   if (claude) return claude;
   if (low.startsWith('gpt-')) {
-    const parts = low.slice(4).split('-');
+    const parts = joinVersionDashes(low.slice(4)).split('-');
     if (parts.every((p: string) => !!p)) return 'GPT-' + parts.map((p: string, i: number) => i ? upperFirst(p) : p).join(' ');
   }
   if (/\s/.test(name)) return name.split(/\s+/).map((w: string) => /^[a-z0-9.]+$/.test(w) ? word(w) : w).join(' ');
   if (name !== low) return name;
-  return name.split(/[-_:]+/).filter((p: string) => !!p).map(word).join(' ');
+  return joinVersionDashes(name).split(/[-_:]+/).filter((p: string) => !!p).map(word).join(' ');
 }
 
 export function modelDisplayName(id: string): string {
@@ -71,7 +150,8 @@ function tierOrRoute(short: string, long: string): boolean {
 }
 
 function modelKey(value: string): string {
-  return value.toLowerCase().split(/[\s_-]+/).filter((p: string) => !!p).join('-');
+  const joined = value.toLowerCase().split(/[\s_-]+/).filter((p: string) => !!p).join('-');
+  return joinVersionDashes(joined);
 }
 
 export function sameModelId(a: string, b: string): boolean {

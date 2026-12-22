@@ -48,6 +48,7 @@ func Display(id string) string {
 	if strings.ToLower(base) != base {
 		return base // its own capitals: written the way its maker writes it
 	}
+	base = joinVersionDashes(base)
 	words := strings.FieldsFunc(base, func(r rune) bool { return r == '-' || r == '_' || r == ':' })
 	for i, w := range words {
 		words[i] = word(w)
@@ -117,13 +118,51 @@ func Same(picked, answered string) bool {
 	return longer(p, a) || longer(a, p)
 }
 
-// key is the comparable form of id: core, in lower case, a run of spaces or underscores as one "-".
+// key is the comparable form of id: core, in lower case, a run of spaces or underscores as one "-", and hyphenated
+// short version segments joined as dots ("glm-5-4" and "glm-5.4" compare equal).
 func key(id string) string {
 	s := Clean(id)
 	if s == "" || placeholder(s) {
 		return ""
 	}
-	return joined(strings.ToLower(core(s)), " \t_")
+	return joinVersionDashes(joined(strings.ToLower(core(s)), " \t_"))
+}
+
+// joinVersionDashes joins every maximal run of non-empty pure-digit "-" segments whose segments are all short
+// version components ("0".."9" or "10".."99", so no leading zero) with dots ("5-4" → "5.4"). A run with a long
+// or leading-zero segment ("2024-11-20", "08-06") stays hyphenated. Display and comparison only; ids are never rewritten.
+func joinVersionDashes(s string) string {
+	parts := strings.Split(s, "-")
+	short := func(p string) bool {
+		return len(p) == 1 && p[0] >= '0' && p[0] <= '9' || len(p) == 2 && p[0] != '0' && digits(p)
+	}
+	chunks := make([]string, 0, len(parts))
+	for i := 0; i < len(parts); {
+		if !digits(parts[i]) {
+			chunks = append(chunks, parts[i])
+			i++
+			continue
+		}
+		j := i
+		for j+1 < len(parts) && digits(parts[j+1]) {
+			j++
+		}
+		run := parts[i : j+1]
+		merged := len(run) >= 2
+		for _, p := range run {
+			if !short(p) {
+				merged = false
+				break
+			}
+		}
+		if merged {
+			chunks = append(chunks, strings.Join(run, "."))
+		} else {
+			chunks = append(chunks, strings.Join(run, "-"))
+		}
+		i = j + 1
+	}
+	return strings.Join(chunks, "-")
 }
 
 // named is the comparable form of the name id reads as (Display): in lower case, its words joined by "-".
@@ -219,19 +258,51 @@ func cutBedrockVersion(s string) string {
 	return s[:v]
 }
 
-// cutDate drops a trailing "-YYYYMMDD", or "-YYYYMMDD-N" with a one- or two-digit build counter, when something is
-// left before it.
+// cutDate drops a trailing "-YYYYMMDD" / "-YYYYMMDD-N", or a calendar-valid "-YYMMDD" / "-YYMMDD-N" with a
+// one- or two-digit build counter, when something is left before it. Six-digit stamps are accepted only when they
+// name a real 2020-2099 date, so numeric ids such as "010101" or "261301" stay.
 func cutDate(s string) string {
 	t := s
-	if i := strings.LastIndexByte(t, '-'); i > 0 && len(t)-i-1 <= 2 && digits(t[i+1:]) {
-		if j := strings.LastIndexByte(t[:i], '-'); j > 0 && i-j-1 == 8 && digits(t[j+1:i]) {
-			return t[:j]
+	if i := strings.LastIndexByte(t, '-'); i > 0 {
+		tail := t[i+1:]
+		if len(tail) <= 2 && digits(tail) {
+			if j := strings.LastIndexByte(t[:i], '-'); j > 0 {
+				date := t[j+1 : i]
+				if len(date) == 8 && digits(date) {
+					return t[:j]
+				}
+				if len(date) == 6 && isValidSixDigitDate(date) {
+					return t[:j]
+				}
+			}
+		}
+		if len(tail) == 8 && digits(tail) {
+			return t[:i]
+		}
+		if len(tail) == 6 && isValidSixDigitDate(tail) {
+			return t[:i]
 		}
 	}
-	if i := strings.LastIndexByte(t, '-'); i > 0 && len(t)-i-1 == 8 && digits(t[i+1:]) {
-		return t[:i]
-	}
 	return s
+}
+
+// isValidSixDigitDate reports whether d is exactly six ASCII digits naming a Gregorian date in 2020-2099: yy is
+// 20..99, mm 1..12 and dd within the month's days (February has 29 in a leap year, which for this range is yy%4==0).
+func isValidSixDigitDate(d string) bool {
+	if len(d) != 6 || !digits(d) {
+		return false
+	}
+	yy := int(d[0]-'0')*10 + int(d[1]-'0')
+	mm := int(d[2]-'0')*10 + int(d[3]-'0')
+	dd := int(d[4]-'0')*10 + int(d[5]-'0')
+	if yy < 20 || yy > 99 || mm < 1 || mm > 12 || dd < 1 {
+		return false
+	}
+	days := [12]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	if mm == 2 && yy%4 == 0 {
+		days[1] = 29
+	}
+	return dd <= days[mm-1]
 }
 
 // claude names Claude's ids: "claude-opus-5-5" → "Opus 5.5", "claude-3-5-sonnet" → "Sonnet 3.5", a tier alias
@@ -262,7 +333,7 @@ func gpt(s string) (string, bool) {
 	if !ok || rest == "" {
 		return "", false
 	}
-	parts := strings.Split(rest, "-")
+	parts := strings.Split(joinVersionDashes(rest), "-")
 	for _, p := range parts {
 		if p == "" {
 			return "", false
@@ -323,11 +394,17 @@ func title(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-// allVersion: every part is a one- or two-digit number.
+// allVersion: every part is a one- or two-digit number, or a dotted group of such numbers ("5.5"); an empty
+// sub-part ("5..5") is rejected.
 func allVersion(parts []string) bool {
 	for _, p := range parts {
-		if len(p) == 0 || len(p) > 2 || !digits(p) {
+		if p == "" {
 			return false
+		}
+		for _, sub := range strings.Split(p, ".") {
+			if len(sub) == 0 || len(sub) > 2 || !digits(sub) {
+				return false
+			}
 		}
 	}
 	return true

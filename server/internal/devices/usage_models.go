@@ -18,8 +18,9 @@ import (
 
 // usageModelKey is a model's id without what only says where it runs or which snapshot it is, its case kept, as the
 // web's bareModel (web/src/lib/model-change.ts) has it: a gateway's vendor path ("vendor/glm-5.1"), Bedrock's region
-// and vendor prefix and version suffix ("us.anthropic.…-v1:0"), Vertex's "@<date>", a trailing "-YYYYMMDD". A
-// context-size suffix ("[1m]") stays: the apps name it as another model.
+// and vendor prefix and version suffix ("us.anthropic.…-v1:0"), Vertex's "@<date>", a trailing "-YYYYMMDD" or
+// calendar-valid "-YYMMDD" (with an optional build counter). A context-size suffix ("[1m]") stays: the apps name it as
+// another model.
 func usageModelKey(id string) string {
 	whole := strings.TrimSpace(id)
 	s := whole[strings.LastIndex(whole, "/")+1:]
@@ -41,13 +42,56 @@ func usageModelKey(id string) string {
 			s = s[:i]
 		}
 	}
-	if n := len(s); n > 9 && s[n-9] == '-' && isDigits(s[n-8:]) {
-		s = s[:n-9]
-	}
+	s = cutUsageSnapshotDate(s)
 	if s == "" {
 		return whole
 	}
 	return s + tail
+}
+
+// cutUsageSnapshotDate drops a trailing "-YYYYMMDD" / "-YYYYMMDD-N", or a calendar-valid "-YYMMDD" / "-YYMMDD-N"
+// (N a one- or two-digit build counter), when something non-empty precedes the date's dash. It mirrors
+// modelname.cutDate for the case-preserving usage key; invalid six-digit numbers stay.
+func cutUsageSnapshotDate(s string) string {
+	if i := strings.LastIndexByte(s, '-'); i > 0 {
+		tail := s[i+1:]
+		if len(tail) <= 2 && isDigits(tail) {
+			if j := strings.LastIndexByte(s[:i], '-'); j > 0 {
+				date := s[j+1 : i]
+				if len(date) == 8 && isDigits(date) {
+					return s[:j]
+				}
+				if len(date) == 6 && validSixDigitUsageDate(date) {
+					return s[:j]
+				}
+			}
+		}
+		if len(tail) == 8 && isDigits(tail) {
+			return s[:i]
+		}
+		if len(tail) == 6 && validSixDigitUsageDate(tail) {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+// validSixDigitUsageDate validates a six-digit YYMMDD stamp as a 2020-2099 Gregorian date (February leap rule).
+func validSixDigitUsageDate(d string) bool {
+	if len(d) != 6 || !isDigits(d) {
+		return false
+	}
+	yy := int(d[0]-'0')*10 + int(d[1]-'0')
+	mm := int(d[2]-'0')*10 + int(d[3]-'0')
+	dd := int(d[4]-'0')*10 + int(d[5]-'0')
+	if yy < 20 || yy > 99 || mm < 1 || mm > 12 || dd < 1 {
+		return false
+	}
+	days := [12]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	if mm == 2 && yy%4 == 0 {
+		days[1] = 29
+	}
+	return dd <= days[mm-1]
 }
 
 func isDigits(s string) bool {

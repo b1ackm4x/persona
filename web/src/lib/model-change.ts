@@ -3,7 +3,7 @@
 // the model picker; a reply whose model is unknown is skipped, and nothing goes inside an exchange.
 
 import { legacyEngineSwitch } from "./engine-switch";
-import { cleanModelRef, modelDisplayName, sameModelId } from "./model-display";
+import { cleanModelRef, cutSnapshotDate, modelDisplayName, sameModelId } from "./model-display";
 import { resolveAgyEffortVariant, splitAgyEffortVariant } from "./model-variant-groups";
 import { isOrchestratorModelId } from "./orchestrator-model-id";
 import type { ChatLine, ChatLinesOptions, Segment } from "./turns";
@@ -21,14 +21,17 @@ export interface ModelChange {
 
 /** A model id without what only says where it runs or which snapshot it is, its case kept: a gateway's vendor path
  *  ("vendor/glm-5.1"), Bedrock's region and vendor prefix and version suffix ("us.anthropic.…-v1:0"), Vertex's
- *  "@<date>", a trailing "-YYYYMMDD". A context-size suffix ("[1m]") stays: it names another model to compare with. */
+ *  "@<date>", a trailing "-YYYYMMDD" or calendar-valid "-YYMMDD" (with an optional 1-2 digit build counter).
+ *  A context-size suffix ("[1m]") stays: it names another model to compare with. Version hyphens are kept as hyphens. */
 export function bareModel(id: string): string {
   let s = id.trim();
   s = s.slice(s.lastIndexOf("/") + 1);
   s = s.replace(/^(?:[a-z]+\.)?anthropic\./i, "");
   s = s.replace(/@[^@]*$/, "");
   s = s.replace(/-v\d+:\d+(?=(?:\[[^\]]*\])?$)/i, ""); // only with the colon: "deepseek-v3" is a model
-  s = s.replace(/-\d{8}(?=(?:\[[^\]]*\])?$)/, "");
+  const window = /\[[^\]]*\]$/.exec(s);
+  if (window) s = cutSnapshotDate(s.slice(0, window.index)) + s.slice(window.index);
+  else s = cutSnapshotDate(s);
   return s || id.trim();
 }
 

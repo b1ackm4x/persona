@@ -44,7 +44,21 @@
     ["seed Lite", "Seed Lite", ""],
     ["`Opus 5.5` and saved as your default for new sessions", "Opus 5.5", ""],
     ["\u001b[1mOpus (1M context)\u001b[22m", "Opus", "1M"],
-    ["Default (recommended)", "Default (recommended)", ""]
+    ["Default (recommended)", "Default (recommended)", ""],
+    ["glm-5-4-261123", "GLM 5.4", ""],
+    ["glm-5-4-261123-1", "GLM 5.4", ""],
+    ["glm-5-4", "GLM 5.4", ""],
+    ["vendor/glm-5-4-261123[1m]", "GLM 5.4", "1M"],
+    ["seed-2-1-pro-261123", "Seed 2.1 Pro", ""],
+    ["gpt-6-2-sol-261123", "GPT-6.2 Sol", ""],
+    ["claude-opus-5.5", "Opus 5.5", ""],
+    ["model-240229", "Model", ""],
+    ["model-260229", "Model 260229", ""],
+    ["model-261301", "Model 261301", ""],
+    ["model-128000", "Model 128000", ""],
+    ["model-010101", "Model 010101", ""],
+    ["gpt-4o-2024-11-20", "GPT-4o 2024 11 20", ""],
+    ["model-08-06", "Model 08 06", ""]
   ],
   "same": [
     ["seed-ultrafast[1m]", "model_api/seed-serving-dev-test-20261128", false],
@@ -69,6 +83,24 @@
     ["`Opus 5.5` and saved as your default for new sessions", "claude-opus-5-5-20261101", true],
     ["seed Lite", "seed-ultrafast", false],
     ["Opus 5.5", "claude-sonnet-5-5", false],
-    ["`seed Lite`", "", false]
+    ["`seed Lite`", "", false],
+    ["glm-5.4", "glm-5-4-261123", true],
+    ["glm-5.4", "glm-5-4-261123-1", true],
+    ["glm-5.4", "glm-5-4", true],
+    ["GLM-5.4", "vendor/glm-5-4-261123[1m]", true],
+    ["seed-2.1-pro", "seed-2-1-pro-261123", true],
+    ["gpt-6.2-sol", "gpt-6-2-sol-261123", true],
+    ["claude-opus-5.5", "claude-opus-5-5", true],
+    ["opus", "claude-opus-5.5", true],
+    ["model", "model-240229", true],
+    ["glm-5.4", "glm-5.3", false],
+    ["glm-5.4", "glm-5-3-261123", false],
+    ["glm-5.4", "glm-5", false],
+    ["glm-5.4", "glm-54", false],
+    ["glm-5.4", "glm-5.40", false],
+    ["model", "model-261301", false],
+    ["model", "model-260229", false],
+    ["model", "model-128000", false],
+    ["model", "model-010101", false]
   ]
 }

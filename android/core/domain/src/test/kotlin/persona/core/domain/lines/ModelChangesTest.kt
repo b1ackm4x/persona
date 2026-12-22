@@ -126,4 +126,18 @@ class ModelChangesTest {
         assertEquals("deepseek-v3", ModelChanges.bareModel("deepseek-v3"))
         assertEquals("claude-opus-5-5[1m]", ModelChanges.bareModel("claude-opus-5-5-20260101[1m]"))
     }
+
+    @Test fun bareModelStripsCalendarValidSixDigitSnapshotsButKeepsInvalidOnes() {
+        assertEquals("glm-5-4", ModelChanges.bareModel("glm-5-4-261123"))
+        assertEquals("glm-5-4", ModelChanges.bareModel("glm-5-4-261123-1"))
+        assertEquals("glm-5-4[1m]", ModelChanges.bareModel("glm-5-4-261123[1m]"))
+        assertEquals("claude-sonnet-4-5", ModelChanges.bareModel("claude-sonnet-4-5-20250929"))
+        assertEquals("model", ModelChanges.bareModel("model-240229")) // leap year
+        assertEquals("model-260229", ModelChanges.bareModel("model-260229")) // 2026 is not a leap year
+        assertEquals("model-260431", ModelChanges.bareModel("model-260431")) // April has 30 days
+        assertEquals("model-261301", ModelChanges.bareModel("model-261301")) // month 13
+        assertEquals("model-128000", ModelChanges.bareModel("model-128000")) // year outside 2020-2099
+        assertEquals("model-010101", ModelChanges.bareModel("model-010101"))
+        assertEquals("model-261123-123", ModelChanges.bareModel("model-261123-123")) // build counter too long
+    }
 }
