@@ -537,12 +537,21 @@ private class AssistantPageContext(
                 commit = { view.archived.value = view.archived.value - key },
                 isActive = { active == key },
                 moveAway = {
-                    val target = nextArchiveTargetKey(
-                        archiveOrderedKeys(snapshot.conversations), key, snapshot.mainSession,
+                    // Match the sidebar's visual order and skip other optimistic masks/tombstones so a fast second
+                    // archive cannot route back into the conversation just archived (#33698 P0-2).
+                    val orderedKeys = archiveVisibleOrderKeys(
+                        snapshot = snapshot,
+                        words = words,
+                        archivedKey = key,
+                        excludedKeys = view.archived.value + history.deleted,
+                        conversationTreeEnabled = conversationPreparation.groups.conversationTreeEnabled,
                     )
+                    val target = nextArchiveTargetKey(orderedKeys, key, snapshot.mainSession)
                     if (target != null) openConversation(target) else openMain()
+                    target ?: latestMain.value
                 },
                 moveBack = { openConversation(key) },
+                isShowing = { target -> view.newChat.value == null && active == target },
             ),
         )
     }
@@ -933,8 +942,8 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
             clear = { onFailed -> latestPerformClearHolder.value(onFailed) },
         )
     }
-    val mutations = remember(pageManagement, inputs.repository, scope, haptics, feedback, resources, toast) {
-        AssistantConversationMutations(pageManagement, inputs.repository, scope, haptics, feedback, toast, resources)
+    val mutations = remember(pageManagement, inputs.repository, conversationWriteScope, haptics, feedback, resources, toast) {
+        AssistantConversationMutations(pageManagement, inputs.repository, conversationWriteScope, haptics, feedback, toast, resources)
     }
     val needsRoom = remember { NeedsRoom() }
     val focusTarget = rememberUpdatedState(composerState.composer)

@@ -217,6 +217,18 @@ fun AssistantSidebarContent(
         onRenameFold = foldStore::renameTagGroupFold,
         onFailure = { failure = it },
     )
+    // The visual projection performArchive's navigation order must match; declared before the function because the
+    // async archive/undo callbacks read them.
+    val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
+        received.copy(conversationOrder = conversationArrangeUi.order)
+    } else received
+    val previewedSnapshot = groupController.applyPreview(orderedSnapshot)
+    val conversationTreeEnabled = sidebarConversationTreeEnabled()
+    // The coordinator outlives the composition that started an archive (a late undo-failure callback can land seconds
+    // later); read the current selection/main key through remembered state so those callbacks never capture a stale
+    // `active` parameter (#33698 P1-1).
+    val latestActive = rememberUpdatedState(active)
+    val latestMain = rememberUpdatedState(received.mainSession)
     fun performArchive(session: Session) {
         if (management?.takeUnless { demo } == null) return
         if (session.key in history.archiving) return
@@ -227,23 +239,27 @@ fun AssistantSidebarContent(
                 hide = { history.beginArchiving(session.key) },
                 reveal = { history.rollbackArchiving(session.key) },
                 commit = { history.commitArchiving(session.key) },
-                isActive = { active == session.key },
+                isActive = { latestActive.value == session.key },
                 moveAway = {
                     val target = nextArchiveTargetKey(
-                        archiveOrderedKeys(received.conversations), session.key, received.mainSession,
+                        archiveVisibleOrderKeys(
+                            snapshot = previewedSnapshot,
+                            words = words,
+                            archivedKey = session.key,
+                            excludedKeys = archived + history.deleted,
+                            conversationTreeEnabled = conversationTreeEnabled,
+                        ),
+                        session.key, received.mainSession,
                     )
                     if (target != null) onOpen(target)
                     else onAction(AssistantSidebarAction.MainConversation)
+                    target ?: latestMain.value
                 },
                 moveBack = { onOpen(session.key) },
+                isShowing = { target -> latestActive.value == target },
             ),
         )
     }
-    val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
-        received.copy(conversationOrder = conversationArrangeUi.order)
-    } else received
-    val previewedSnapshot = groupController.applyPreview(orderedSnapshot)
-    val conversationTreeEnabled = sidebarConversationTreeEnabled()
     val groups = remember(conversationTreeEnabled, previewedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
         orthogonalConversationGroups(previewedSnapshot.copy(conversations = history.tagged(previewedSnapshot.conversations.filter {
             !it.deleted && it.key !in archived && it.key !in history.deleted

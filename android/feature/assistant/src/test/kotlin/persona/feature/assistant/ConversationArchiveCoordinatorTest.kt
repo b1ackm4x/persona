@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -98,13 +99,21 @@ class ConversationArchiveCoordinatorTest {
         var hideCount = 0
         var revealCount = 0
         var commitCount = 0
+        var awayCount = 0
+        var backCount = 0
+        /** The key [moveAway] reports as its landing target. */
+        var awayTarget: SessionKey? = null
+        /** Configurable "still on the automatic landing" probe; calls are recorded in [showingCalls]. */
+        var showing: (SessionKey?) -> Boolean = { true }
+        val showingCalls = mutableListOf<SessionKey?>()
         fun interaction() = ConversationArchiveCoordinator.Interaction(
             hide = { hideCount++; events += "hide" },
             reveal = { revealCount++; events += "reveal" },
             commit = { commitCount++; events += "commit" },
             isActive = { active },
-            moveAway = { events += "away" },
-            moveBack = { events += "back" },
+            moveAway = { awayCount++; events += "away"; awayTarget },
+            moveBack = { backCount++; events += "back" },
+            isShowing = { target -> showingCalls += target; showing(target) },
         )
     }
 
@@ -251,6 +260,110 @@ class ConversationArchiveCoordinatorTest {
         assertEquals(2, ui.hideCount)
     }
 
+    @Test fun undoFailureWhileStillOnArchivedSessionMovesAwayAgainRefreshesAndCommits() = runTest {
+        val management = RecordingManagement().apply { unarchiveError = IOException("unarchive down") }
+        val repo = RecordingRepository(snapshotWithKey())
+        val errors = mutableListOf<Throwable>()
+        val ui = Ui().apply {
+            active = true
+            awayTarget = SessionKey("hub", "b")
+        }
+        val coord = coordinator(this, repo, management, JToastState(), errors = errors)
+
+        val handle = coord.archive(key, "Archived", "Undo", ui.interaction())
+        runCurrent()
+        advanceUntilIdle()
+        assertEquals(1, ui.commitCount)
+
+        coord.undo(handle)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(listOf(key), management.unarchives)
+        assertEquals(1, errors.size)
+        // Initial hide plus the failure re-hide; initial moveAway plus the failure re-moveAway after undo moved back.
+        assertEquals(2, ui.hideCount)
+        assertEquals(2, ui.awayCount)
+        // The archive committed once and the undo-failure convergence commits again: no mask leaks.
+        assertEquals(2, ui.commitCount)
+        // The failure path re-reads the hub so the repository cannot stay on the rolled-back archived=false row.
+        assertEquals(2, repo.refreshCount)
+        assertTrue(ui.events.indexOf("back") < ui.events.lastIndexOf("away"))
+    }
+
+    @Test fun inFlightUndoWithSuccessfulArchiveButFailedUnarchiveRefreshesHidesAndCommits() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val management = RecordingManagement().apply {
+            archiveGate = gate
+            unarchiveError = IOException("unarchive down")
+        }
+        val repo = RecordingRepository(snapshotWithKey())
+        val errors = mutableListOf<Throwable>()
+        val ui = Ui().apply { active = true }
+        val coord = coordinator(this, repo, management, JToastState(), errors = errors)
+
+        val handle = coord.archive(key, "Archived", "Undo", ui.interaction())
+        runCurrent()
+        coord.undo(handle)
+        runCurrent()
+        // Undo is parked waiting for the in-flight archive; the unarchive call has not happened yet.
+        assertTrue(management.unarchives.isEmpty())
+
+        gate.complete(Unit)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(listOf(key), management.archives)
+        assertEquals(listOf(key), management.unarchives)
+        assertEquals(1, errors.size)
+        // The archive never committed because undo took ownership; the failure convergence commits exactly once.
+        assertEquals(2, ui.hideCount)
+        assertEquals(2, ui.awayCount)
+        assertEquals(1, ui.commitCount)
+        assertEquals(1, repo.refreshCount)
+    }
+
+    @Test fun failedSlowArchiveRollbackSkipsMoveBackWhenUserAlreadyMovedElsewhere() = runTest {
+        val management = RecordingManagement().apply { archiveError = IOException("archive down") }
+        val repo = RecordingRepository(snapshotWithKey())
+        val errors = mutableListOf<Throwable>()
+        val ui = Ui().apply {
+            active = true
+            awayTarget = SessionKey("hub", "b")
+            showing = { false } // the user manually opened another conversation during the slow archive
+        }
+        val coord = coordinator(this, repo, management, JToastState(), errors = errors)
+
+        coord.archive(key, "Archived", "Undo", ui.interaction())
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, errors.size)
+        assertEquals(1, ui.revealCount)
+        assertEquals(0, ui.backCount)
+        assertEquals(listOf(SessionKey("hub", "b")), ui.showingCalls)
+    }
+
+    @Test fun failedSlowArchiveRollbackMovesBackWhenPaneStillOnAutomaticTarget() = runTest {
+        val management = RecordingManagement().apply { archiveError = IOException("archive down") }
+        val repo = RecordingRepository(snapshotWithKey())
+        val errors = mutableListOf<Throwable>()
+        val ui = Ui().apply {
+            active = true
+            awayTarget = SessionKey("hub", "b")
+        }
+        val coord = coordinator(this, repo, management, JToastState(), errors = errors)
+
+        coord.archive(key, "Archived", "Undo", ui.interaction())
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, errors.size)
+        assertEquals(1, ui.revealCount)
+        assertEquals(1, ui.backCount)
+        assertEquals(listOf(SessionKey("hub", "b")), ui.showingCalls)
+    }
+
     @Test fun undoIsReentrant() = runTest {
         val management = RecordingManagement()
         val repo = RecordingRepository(snapshotWithKey())
@@ -284,6 +397,54 @@ class ConversationArchiveCoordinatorTest {
         val archived = Session(machineId = "hub", sessionId = "b", archived = true)
         val deleted = Session(machineId = "hub", sessionId = "c", deleted = true)
         assertEquals(listOf(SessionKey("hub", "a")), archiveOrderedKeys(listOf(open, archived, deleted)))
+    }
+
+    @Test fun archiveVisibleOrderKeysUsesSidebarOrderAndSkipsMasksAndNonTargets() {
+        val main = Session(machineId = "hub", sessionId = "main", title = "Main", assistant = true)
+        val background = Session(machineId = "hub", sessionId = "bg", title = "Supervisor", assistant = true)
+        val direction = Session(machineId = "hub", sessionId = "d", title = "Direction", assistant = true)
+        val pinned = Session(machineId = "hub", sessionId = "p", title = "Pinned", assistant = true)
+        // Deliberately shuffled raw hub order; updated times are newest-first within Recent.
+        val newest = Session(machineId = "hub", sessionId = "b", title = "B", assistant = true, updatedAt = "2026-12-22T09:00:00Z")
+        val archivedNow = Session(machineId = "hub", sessionId = "a", title = "A", assistant = true, updatedAt = "2026-12-21T09:00:00Z")
+        val oldest = Session(machineId = "hub", sessionId = "c", title = "C", assistant = true, updatedAt = "2026-12-20T09:00:00Z")
+        val deleted = Session(machineId = "hub", sessionId = "del", title = "Deleted", assistant = true, deleted = true)
+        val external = persona.core.contracts.ExternalDirection(sessionId = "ext")
+        val snapshot = AssistantSnapshot(
+            mainSession = SessionKey("hub", "main"),
+            conversations = listOf(oldest, archivedNow, newest, pinned, direction, main, background, deleted),
+            leaders = listOf("d", "ext"),
+            externalDirections = mapOf("ext" to external),
+            conversationPins = listOf(persona.core.contracts.api.ConversationPin(conversationId = "p")),
+            backgroundSupervisor = "bg",
+        )
+        val words = ConversationWords(untitled = "Untitled", handoff = "Handoff", handoffNamed = "Handoff")
+        val aKey = SessionKey("hub", "a")
+        val bKey = SessionKey("hub", "b")
+
+        // The host passes the current mask set, which already contains the key being archived (hide runs first) and
+        // the previous fast-archived B. The function keeps A to locate its position but drops every other mask.
+        val ordered = archiveVisibleOrderKeys(
+            snapshot = snapshot,
+            words = words,
+            archivedKey = aKey,
+            excludedKeys = setOf(aKey, bKey),
+        )
+
+        assertEquals(
+            listOf(
+                SessionKey("hub", "d"), // Directions (external `ext` row skipped)
+                SessionKey("hub", "p"), // Pinned
+                aKey, // Recent, updated desc: A then C (B masked out)
+                SessionKey("hub", "c"),
+            ),
+            ordered,
+        )
+        // The next row after the archived A is C, never the previously archived B.
+        assertEquals(SessionKey("hub", "c"), nextArchiveTargetKey(ordered, aKey, SessionKey("hub", "main")))
+        // Non-targets never appear.
+        listOf(SessionKey("hub", "main"), SessionKey("hub", "bg"), SessionKey("", "ext"), bKey, SessionKey("hub", "del"))
+            .forEach { assertFalse(it in ordered) }
     }
 
     private fun Ui.moveBackCount(): Int = events.count { it == "back" }

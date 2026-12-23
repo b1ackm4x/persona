@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -63,6 +64,7 @@ import persona.core.designsystem.AppFeedback
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.FeedbackAction
 import persona.core.designsystem.FeedbackStyle
+import persona.core.designsystem.JToastState
 import persona.core.designsystem.LocalAppFeedback
 import persona.core.designsystem.LocalHomeDrawer
 import persona.core.designsystem.PersonaTheme
@@ -149,6 +151,64 @@ class AssistantArchiveRaceRegressionTest {
         history.settle(snapshotState.value.conversations + archivedList, snapshotState.value.conversations)
         assertFalse(older.key in history.restoring)
         assertEquals(listOf(old.key), history.shownArchived(openKeys(snapshotState.value.conversations)).map { it.key })
+    }
+
+    @Test
+    fun inFlightUndoFailureRefreshesAndConvergesRepositoryBackToServerArchivedState() = runTest {
+        // The archive POST is still in flight when Undo lands; the archive then succeeds while the replacement
+        // unarchive fails. Reproduces the #33698 P0-1 drift where the failed unarchive fence rolls the row back to
+        // its original archived=false value and the archive coroutine skipped its refresh because undo was requested.
+        val archiveGate = CompletableDeferred<Unit>()
+        val errors = mutableListOf<Throwable>()
+        val management = object : BaseFakeManagement() {
+            override suspend fun archiveConversation(session: SessionKey) {
+                archiveGate.await()
+            }
+            override suspend fun unarchiveConversation(session: SessionKey) {
+                throw IOException("unarchive down")
+            }
+        }
+        val repository = DriftArchiveRepository(
+            initial = AssistantSnapshot(main.key, listOf(main, first)),
+            archivedKey = first.key,
+        )
+        var hideCount = 0
+        var commitCount = 0
+        val interaction = ConversationArchiveCoordinator.Interaction(
+            hide = { hideCount += 1 },
+            reveal = {},
+            commit = { commitCount += 1 },
+            isActive = { true },
+            moveAway = { second.key },
+            moveBack = {},
+        )
+        val coordinator = ConversationArchiveCoordinator(
+            scope = this,
+            repository = repository,
+            management = management,
+            haptics = {},
+            feedback = null,
+            toast = JToastState(),
+            presentError = { errors += it },
+        )
+
+        val handle = coordinator.archive(first.key, "Archived", "Undo", interaction)
+        runCurrent()
+        coordinator.undo(handle)
+        runCurrent()
+        archiveGate.complete(Unit)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, errors.size)
+        // The failure path must re-read the hub instead of trusting the rolled-back fence projection.
+        assertTrue(repository.refreshCount >= 1)
+        val row = repository.assistant.value.conversations.first { it.key == first.key }
+        assertTrue("local snapshot must converge to the hub's archived state, not archived=false drift", row.archived)
+        // Initial hide plus the failure re-hide; the archive never committed because undo owned it, so the failure
+        // convergence commits the mask exactly once.
+        assertEquals(2, hideCount)
+        assertEquals(1, commitCount)
     }
 
     @Test
@@ -315,6 +375,55 @@ class AssistantArchiveRaceRegressionTest {
         rule.onNode(hasText(second.title!!) and hasClickAction()).performTouchInput { swipeLeft() }
         rule.waitForIdle()
         assertEquals(listOf(first, second), archived)
+    }
+
+    /**
+     * Semantic stand-in for [persona.core.data.RealAssistantRepository]'s archive fence rollback: a replacement
+     * unarchive intent inherits the original pre-archive row, and a `false` finisher restores it with
+     * `archived = false` even though the hub already archived the conversation. [refresh] re-reads the hub, where the
+     * archive has landed.
+     */
+    private class DriftArchiveRepository(
+        initial: AssistantSnapshot,
+        private val archivedKey: SessionKey,
+    ) : AssistantRepository {
+        override val assistant = MutableStateFlow(initial)
+        var refreshCount = 0
+        private var originalPrior: Session? = null
+
+        override suspend fun refresh() {
+            refreshCount += 1
+            assistant.value = assistant.value.copy(
+                conversations = assistant.value.conversations.map {
+                    if (it.key == archivedKey) it.copy(archived = true) else it
+                },
+            )
+        }
+
+        override suspend fun beginConversationArchive(
+            session: SessionKey,
+            archived: Boolean,
+        ): suspend (Boolean) -> Unit {
+            val current = assistant.value.conversations.firstOrNull { it.key == session }
+            // The first (archive) fence captures the server row; a chained undo fence inherits that same original
+            // prior instead of the optimistic projection, matching RealAssistantRepository.
+            if (originalPrior == null) originalPrior = current?.copy(archived = false)
+            assistant.value = assistant.value.copy(
+                conversations = assistant.value.conversations.map {
+                    if (it.key == session) it.copy(archived = archived) else it
+                },
+            )
+            return { succeeded ->
+                if (!succeeded) {
+                    val restore = originalPrior ?: current
+                    assistant.value = assistant.value.copy(
+                        conversations = assistant.value.conversations.map {
+                            if (it.key == session && restore != null) restore else it
+                        },
+                    )
+                }
+            }
+        }
     }
 
     private open class BaseFakeManagement : AssistantManagement {

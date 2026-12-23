@@ -11,6 +11,7 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantRepository
+import persona.core.contracts.api.AssistantSnapshot
 import persona.core.designsystem.AppFeedback
 import persona.core.designsystem.FeedbackAction
 import persona.core.designsystem.FeedbackNotice
@@ -49,10 +50,18 @@ internal class ConversationArchiveCoordinator(
         val commit: () -> Unit,
         /** Whether the archived conversation is the one currently open. */
         val isActive: () -> Boolean,
-        /** Move the open pane to the adjacent conversation, or to Main when there is no next one. */
-        val moveAway: () -> Unit,
+        /**
+         * Move the open pane to the adjacent conversation, or to Main / the blank new-chat page when there is no next
+         * one. Returns the automatic landing key (null when the host opens the blank new-chat page).
+         */
+        val moveAway: () -> SessionKey?,
         /** Move the open pane back to the archived conversation (undo or failed archive). */
         val moveBack: () -> Unit,
+        /**
+         * Whether the pane is still on the automatic [moveAway] landing [Handle.movedTo]. A user who navigated away
+         * manually must not be pulled back by a late failure rollback. Defaults to `true` for simple fakes.
+         */
+        val isShowing: (SessionKey?) -> Boolean = { true },
     )
 
     internal class Handle(
@@ -67,6 +76,8 @@ internal class ConversationArchiveCoordinator(
         @Volatile var undoRequested: Boolean = false
         @Volatile var undoStarted: Boolean = false
         @Volatile var navigatedAway: Boolean = false
+        /** The key [Interaction.moveAway] landed on, used to detect whether the user later navigated elsewhere. */
+        @Volatile var movedTo: SessionKey? = null
     }
 
     /** Start one optimistic archive. Returns the handle the Undo action closes over. */
@@ -81,7 +92,7 @@ internal class ConversationArchiveCoordinator(
         haptics(Haptic.Tap)
         if (interaction.isActive()) {
             handle.navigatedAway = true
-            interaction.moveAway()
+            handle.movedTo = interaction.moveAway()
         }
         showUndoNotice(handle, archivedWord, undoWord)
         scope.launch { runArchive(handle) }
@@ -151,7 +162,10 @@ internal class ConversationArchiveCoordinator(
 
     private fun rollbackAfterFailure(handle: Handle, error: Exception?) {
         handle.interaction.reveal()
-        if (handle.navigatedAway) handle.interaction.moveBack()
+        // A late archive failure must not yank the pane back if the user already opened another conversation.
+        if (handle.navigatedAway && handle.interaction.isShowing(handle.movedTo)) {
+            handle.interaction.moveBack()
+        }
         if (error != null) presentError(error)
     }
 
@@ -189,12 +203,23 @@ internal class ConversationArchiveCoordinator(
             finishUnarchive(true)
             assistantAttempt { repository.refresh() }
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { finishUnarchive(false) }
+            withContext(NonCancellable) {
+                finishUnarchive(false)
+                assistantAttempt { repository.refresh() }
+            }
             throw cancelled
         } catch (error: Exception) {
             finishUnarchive(false)
+            // The hub still has the conversation archived: re-apply the mask and move off it, then re-converge the
+            // repository so a failed rollback fence cannot leave a local archived=false drift or a leaked mask.
             handle.interaction.hide()
+            if (handle.navigatedAway && handle.interaction.isActive()) {
+                handle.movedTo = handle.interaction.moveAway()
+            }
             presentError(error)
+            assistantAttempt { repository.refresh() }
+            awaitArchivedConvergence(handle.key)
+            handle.interaction.commit()
         }
     }
 }
@@ -216,3 +241,49 @@ internal fun nextArchiveTargetKey(
 /** The canonical open order the archive navigation uses: live, non-archived, non-deleted conversations. */
 internal fun archiveOrderedKeys(conversations: List<Session>): List<SessionKey> =
     conversations.filter { !it.archived && !it.deleted }.map { it.key }
+
+/**
+ * The sidebar's real visual order for archive navigation (#33698 P0-2): Directions, Pinned, browser-style sidebar
+ * groups, then Others/Recent. The raw hub array is neither sorted nor filtered, so routing through
+ * [orthogonalConversationGroups] matches what the user actually sees.
+ *
+ * [archivedKey] itself is retained in the result so [nextArchiveTargetKey] can locate its position and pick the row
+ * after it; every other key in [excludedKeys] (other optimistic masks and tombstones) is dropped. The main session,
+ * the built-in background supervisor and synthetic external-direction rows are never navigation targets.
+ */
+internal fun archiveVisibleOrderKeys(
+    snapshot: AssistantSnapshot,
+    words: ConversationWords,
+    archivedKey: SessionKey,
+    excludedKeys: Set<SessionKey> = emptySet(),
+    conversationTreeEnabled: Boolean = false,
+): List<SessionKey> {
+    val background = snapshot.backgroundSupervisor?.takeIf(String::isNotBlank)
+    val hiddenOthers = excludedKeys - archivedKey
+    val cleaned = snapshot.copy(
+        conversations = snapshot.conversations.filter {
+            !it.deleted && !it.archived && it.key !in hiddenOthers
+        },
+    )
+    val groups = orthogonalConversationGroups(
+        cleaned,
+        query = "",
+        words = words,
+        activeTag = null,
+        conversationTreeEnabled = conversationTreeEnabled,
+    )
+    val externalIds = groups.externalDirections.keys
+    val ordered = ArrayList<SessionKey>()
+    val seen = HashSet<SessionKey>()
+    fun add(session: Session) {
+        if (session.key == snapshot.mainSession) return
+        if (background != null && session.sessionId == background) return
+        if (session.sessionId in externalIds) return
+        if (seen.add(session.key)) ordered += session.key
+    }
+    groups.directions.forEach(::add)
+    groups.pinned.forEach(::add)
+    groups.sidebarGroups.forEach { section -> section.items.forEach(::add) }
+    groups.others.forEach(::add)
+    return ordered
+}
