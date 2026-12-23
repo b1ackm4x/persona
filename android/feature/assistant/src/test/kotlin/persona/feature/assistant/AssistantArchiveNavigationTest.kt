@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -162,7 +163,7 @@ class AssistantArchiveNavigationTest {
         rule.onNodeWithText("chat:a").assertExists()
         rule.onNodeWithContentDescription("对话列表").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText(first.title!!).assertExists()
+        rule.onNode(hasText(first.title!!) and hasAnyAncestor(isDialog()) and isSelected()).assertExists()
     }
 
     // Archiving the last open chat has no adjacent next: it lands on Main and Undo returns (#33698).
@@ -186,7 +187,7 @@ class AssistantArchiveNavigationTest {
         rule.onNodeWithText("chat:b").assertExists()
         rule.onNodeWithContentDescription("对话列表").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText(second.title!!).assertExists()
+        rule.onNode(hasText(second.title!!) and hasAnyAncestor(isDialog()) and isSelected()).assertExists()
     }
 
     @Test fun endingTheActiveConversationStillOpensTheMainOneWithoutClosingTheList() {
