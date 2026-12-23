@@ -2,11 +2,20 @@ package persona.feature.assistant
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -27,6 +36,11 @@ import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.Haptic
 import persona.core.designsystem.JToastState
 import java.io.IOException
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The archive/undo state machine's race and rollback guarantees (#33698). These run on a test scheduler with fakes so
@@ -120,11 +134,14 @@ class ConversationArchiveCoordinatorTest {
         var archiveError: Throwable? = null
         var unarchiveError: Throwable? = null
         var archiveGate: CompletableDeferred<Unit>? = null
+        /** Completed immediately before [archiveGate] is awaited, so a test can wait until the POST is parked. */
+        var archiveEntered: CompletableDeferred<Unit>? = null
         var unarchiveGate: CompletableDeferred<Unit>? = null
 
         override fun forManager(manager: String?): AssistantManagement = this
         override suspend fun warm() = Unit
         override suspend fun archiveConversation(session: SessionKey) {
+            archiveEntered?.complete(Unit)
             archiveGate?.await()
             archiveError?.let { throw it }
             writeLog += "archive"
@@ -733,6 +750,243 @@ class ConversationArchiveCoordinatorTest {
         assertEquals(listOf(r1Key, r2Key), taggedOrdered)
         assertEquals(r2Key, nextArchiveTargetKey(taggedOrdered, r1Key, mainKey))
         assertFalse(taskKey in taggedOrdered)
+    }
+
+    @Test
+    fun cancellationWhileWaitingOnPredecessorSettlesHandleSignals() = runBlocking {
+        // Handle one is parked inside its archive POST; handle two's runArchive waits on handle one's write phase.
+        // Cancelling the coordinator scope must still complete every signal of handle two via the outer finally, so a
+        // successor or paired undo can never hang on an unregistered/cancelled predecessor (#33698 third-round P0).
+        val entered = CompletableDeferred<Unit>()
+        val management = RecordingManagement().apply {
+            archiveGate = CompletableDeferred()
+            archiveEntered = entered
+        }
+        val repo = RecordingRepository(snapshotWithKey())
+        val job = SupervisorJob()
+        val coordScope = CoroutineScope(job + Dispatchers.Default)
+        val coord = coordinator(coordScope, repo, management, JToastState())
+        try {
+            val handleOne = coord.archive(key, "Archived", "Undo", Ui().interaction())
+            withTimeout(5_000) { entered.await() }
+
+            val handleTwo = coord.archive(key, "Archived again", "Undo", Ui().interaction())
+            // Give handle two a moment to reach the predecessor wait; its write signal cannot complete while handle
+            // one's POST gate is closed.
+            delay(100)
+            assertFalse(handleTwo.archiveWriteDone.isCompleted)
+
+            job.cancel()
+            withTimeout(5_000) { handleTwo.archiveWriteDone.await() }
+
+            assertTrue(handleTwo.beginRegistered.isCompleted)
+            assertTrue(handleTwo.archiveSettled.isCompleted)
+            assertEquals(false, handleTwo.archiveSettled.getCompleted())
+            assertTrue(handleTwo.archiveWriteDone.isCompleted)
+            assertTrue(handleOne.beginRegistered.isCompleted)
+            assertTrue(handleOne.archiveSettled.isCompleted)
+            assertTrue(handleOne.archiveWriteDone.isCompleted)
+        } finally {
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun multiThreadedIoScopeSynchronizesStateAndDispatchesInteractionCallbacksToUiContext() = runBlocking {
+        // Production topology: the coordinator scope is the hub-backed multi-thread Dispatchers.IO scope while the
+        // view callbacks must run on a single main-like dispatcher. A dedicated single-thread executor names its
+        // thread "archive-ui-test" so every callback's thread can be asserted exactly.
+        val uiExecutor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "archive-ui-test") }
+        val uiDispatcher = uiExecutor.asCoroutineDispatcher()
+        val uncaught = ConcurrentLinkedQueue<Throwable>()
+        val reportedErrors = ConcurrentLinkedQueue<Throwable>()
+        val eventThreads = Collections.synchronizedList(ArrayList<Pair<String, String>>())
+        val eventCount = AtomicInteger(0)
+        val ioScope = CoroutineScope(
+            SupervisorJob() + Dispatchers.Default +
+                CoroutineExceptionHandler { _, error -> uncaught += error },
+        )
+        val failArchiveKey = SessionKey("hub", "fail-archive")
+        val failUndoKey = SessionKey("hub", "fail-undo")
+        val stressKeys = (0 until 5).map { index -> SessionKey("hub", "stress-$index") }
+        val allKeys = stressKeys + failArchiveKey + failUndoKey
+        val management = StressArchiveManagement().apply {
+            failArchiveKeys.add(failArchiveKey)
+            failUnarchiveKeys.add(failUndoKey)
+        }
+        val repository = StressArchiveRepository(
+            AssistantSnapshot(mainKey, listOf(mainRow) + allKeys.map { k ->
+                Session(machineId = k.machineId, sessionId = k.sessionId, title = k.sessionId, assistant = true)
+            }),
+        )
+        val coordinator = ConversationArchiveCoordinator(
+            scope = ioScope,
+            repository = repository,
+            management = management,
+            haptics = {},
+            feedback = null,
+            toast = JToastState(),
+            presentError = { error ->
+                eventThreads += "presentError" to Thread.currentThread().name
+                eventCount.incrementAndGet()
+                reportedErrors += error
+            },
+            uiContext = uiDispatcher,
+        )
+
+        fun record(event: String) {
+            eventThreads += event to Thread.currentThread().name
+            eventCount.incrementAndGet()
+        }
+
+        fun interaction() = ConversationArchiveCoordinator.Interaction(
+            hide = { record("hide") },
+            reveal = { record("reveal") },
+            commit = { record("commit") },
+            isActive = { record("isActive"); true },
+            moveAway = { record("moveAway"); SessionKey("hub", "stress-away") },
+            moveBack = { record("moveBack") },
+            isShowing = { _ -> record("isShowing"); true },
+        )
+
+        val allHandles = Collections.synchronizedList(ArrayList<ConversationArchiveCoordinator.Handle>())
+        try {
+            // Deterministic branch coverage under the real multithread topology: an archive failure rolls back with
+            // isShowing/moveBack/presentError, and a failed unarchive re-hides/moves/presents on the UI dispatcher.
+            withContext(uiDispatcher) {
+                allHandles += coordinator.archive(failArchiveKey, "Archived", "Undo", interaction())
+                val undoFailure = coordinator.archive(failUndoKey, "Archived", "Undo", interaction())
+                allHandles += undoFailure
+                coordinator.undo(undoFailure)
+            }
+
+            // Concurrent same-key archive -> undo -> re-archive bursts across several keys, with controlled write
+            // delays and injected failure paths, hammering the generation/handle maps and their finally cleanup.
+            withContext(uiDispatcher) {
+                repeat(8) { round ->
+                    allKeys.forEach { key ->
+                        val handle = coordinator.archive(key, "Archived", "Undo", interaction())
+                        allHandles += handle
+                        delay(2)
+                        if (round % 2 == 0) coordinator.undo(handle)
+                        delay(2)
+                    }
+                }
+            }
+
+            withTimeout(5_000) {
+                allHandles.forEach { it.awaitWritesSettled() }
+                // Let refresh/convergence terminal branches finish their UI dispatches.
+                var stableRounds = 0
+                var previousCount = -1
+                while (stableRounds < 4) {
+                    delay(25)
+                    val currentCount = eventCount.get()
+                    if (currentCount == previousCount) stableRounds++ else {
+                        stableRounds = 0
+                        previousCount = currentCount
+                    }
+                }
+            }
+
+            // A final clean archive/undo cycle per key proves the maps stay consistent and no handle is stuck.
+            val finalHandles = mutableListOf<ConversationArchiveCoordinator.Handle>()
+            withContext(uiDispatcher) {
+                allKeys.forEach { key ->
+                    val handle = coordinator.archive(key, "Archived final", "Undo", interaction())
+                    finalHandles += handle
+                    coordinator.undo(handle)
+                }
+            }
+            withTimeout(5_000) { finalHandles.forEach { it.awaitWritesSettled() } }
+            delay(200)
+
+            val records = synchronized(eventThreads) { eventThreads.toList() }
+            val observed = records.map { it.first }.toSet()
+            listOf(
+                "hide", "reveal", "commit", "isActive", "moveAway", "moveBack", "isShowing", "presentError",
+            ).forEach { event ->
+                assertTrue("expected callback $event to run", event in observed)
+            }
+            val wrongThreads = records.filter { it.second != "archive-ui-test" }
+            assertTrue(
+                "callbacks must run on the single UI thread, got: $wrongThreads",
+                wrongThreads.isEmpty(),
+            )
+            assertTrue("unexpected coordinator exceptions: $uncaught", uncaught.isEmpty())
+            assertTrue(
+                "same-key writes must never overlap: ${management.violations}",
+                management.violations.isEmpty(),
+            )
+            assertTrue("stress write log must contain hub operations", management.operations.isNotEmpty())
+            // Injected failures are reported through presentError rather than escaping the state machine.
+            assertTrue(reportedErrors.isNotEmpty())
+        } finally {
+            ioScope.cancel()
+            uiDispatcher.close()
+            uiExecutor.shutdown()
+        }
+    }
+
+    private class StressArchiveRepository(initial: AssistantSnapshot) : AssistantRepository {
+        override val assistant = MutableStateFlow(initial)
+        override suspend fun refresh() {
+            delay(2)
+        }
+
+        override suspend fun beginConversationArchive(
+            session: SessionKey, archived: Boolean,
+        ): suspend (Boolean) -> Unit {
+            delay(1)
+            assistant.value = assistant.value.copy(
+                conversations = assistant.value.conversations.map { row ->
+                    if (row.key == session) row.copy(archived = archived) else row
+                },
+            )
+            return { _ -> }
+        }
+    }
+
+    private class StressArchiveManagement : AssistantManagement {
+        val failArchiveKeys = ConcurrentHashMap.newKeySet<SessionKey>()
+        val failUnarchiveKeys = ConcurrentHashMap.newKeySet<SessionKey>()
+        val violations = Collections.synchronizedList(mutableListOf<String>())
+        val operations = Collections.synchronizedList(mutableListOf<SessionKey>())
+        private val activeWrites = ConcurrentHashMap<SessionKey, AtomicInteger>()
+
+        override fun forManager(manager: String?): AssistantManagement = this
+        override suspend fun warm() = Unit
+        override suspend fun archiveConversation(session: SessionKey) =
+            write(session, "archive", failArchiveKeys.contains(session))
+        override suspend fun unarchiveConversation(session: SessionKey) =
+            write(session, "unarchive", failUnarchiveKeys.contains(session))
+        override suspend fun archivedConversations(): List<Session> = emptyList()
+        override suspend fun endConversation(session: SessionKey) = Unit
+        override suspend fun renameConversation(session: SessionKey, title: String) = Unit
+        override suspend fun tasks(): List<ScheduledTask> = emptyList()
+        override suspend fun saveTask(task: ScheduledTask): ScheduledTask = task
+        override suspend fun deleteTask(id: String) = Unit
+        override suspend fun runTask(id: String): SessionKey = SessionKey("hub", "task")
+        override suspend fun freshTask(id: String): ScheduledTask = error("Unexpected")
+        override suspend fun runs(): List<Run> = emptyList()
+        override suspend fun notes(): AssistantNotes = AssistantNotes()
+        override suspend fun setNotes(text: String) = Unit
+        override suspend fun memory(): List<MemoryFile> = emptyList()
+        override suspend fun saveMemory(name: String, content: String) = Unit
+        override suspend fun deleteMemory(name: String) = Unit
+
+        private suspend fun write(session: SessionKey, operation: String, fail: Boolean) {
+            val active = activeWrites.computeIfAbsent(session) { AtomicInteger(0) }
+            val concurrent = active.incrementAndGet()
+            if (concurrent > 1) violations += "$operation overlaps another write for $session"
+            operations += session
+            try {
+                delay(4)
+                if (fail) throw IOException("injected $operation failure for $session")
+            } finally {
+                active.decrementAndGet()
+            }
+        }
     }
 
     private fun Ui.moveBackCount(): Int = events.count { it == "back" }

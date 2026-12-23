@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -307,6 +309,127 @@ class AssistantArchiveRaceRegressionTest {
         }
         rule.waitForIdle()
         rule.onAllNodesWithText(first.title!!).assertCountEquals(0)
+    }
+
+    @Test
+    fun sidebarCommitArchivingClearsMaskImmediatelyWhenFenceAlreadyProjectedArchived() {
+        // Third-round review P1: the standalone sidebar's commit hook called commitArchiving(key) without the current
+        // open list, so a fence that had already projected archived=true only moved the key to settledArchiving while
+        // the optimistic archiving mask stayed set. A later remote unarchive (another device) then left the row hidden
+        // forever and the second archive gesture was swallowed by the `key in history.archiving` guard.
+        val choice = AssistantManagerChoice.current.value
+        val snapshotState = MutableStateFlow(
+            AssistantSnapshot(
+                mainSession = main.key,
+                conversations = listOf(main, first),
+                manager = choice.manager,
+                managerId = choice.shown,
+            ),
+        )
+        val archivedCalls = mutableListOf<SessionKey>()
+        val refreshEntered = AtomicBoolean(false)
+        val refreshGate = CompletableDeferred<Unit>()
+        val management = object : BaseFakeManagement() {
+            override suspend fun archiveConversation(session: SessionKey) {
+                archivedCalls += session
+            }
+        }
+        // Mirrors RealAssistantRepository's fence: beginConversationArchive projects the archive immediately. The
+        // refresh parks on a gate so the test releases it only after the archive POST is recorded, then lets the
+        // transient failure surface; convergence already matches the fence projection.
+        val repository = object : AssistantRepository {
+            override val assistant = snapshotState
+            override suspend fun refresh() {
+                refreshEntered.set(true)
+                refreshGate.await()
+                throw IOException("transient refresh failure")
+            }
+            override suspend fun beginConversationArchive(
+                session: SessionKey, archived: Boolean,
+            ): suspend (Boolean) -> Unit {
+                snapshotState.value = snapshotState.value.copy(
+                    conversations = snapshotState.value.conversations.map { row ->
+                        if (row.key == session) row.copy(archived = archived) else row
+                    },
+                )
+                return { _ -> }
+            }
+        }
+        val feedback = object : AppFeedback {
+            override fun failure(failure: Throwable, operation: Boolean): Boolean = true
+            override fun notice(message: String): Boolean = true
+            override fun notice(message: String, style: FeedbackStyle): Boolean = true
+            override fun notice(message: String, action: FeedbackAction, style: FeedbackStyle): Boolean = true
+        }
+        val drafts = object : DraftRepository {
+            override fun observe(key: DraftKey): Flow<DraftSnapshot> =
+                flowOf(DraftSnapshot(HubScope("hub", "gen"), key))
+            override suspend fun read(key: DraftKey): DraftSnapshot =
+                DraftSnapshot(HubScope("hub", "gen"), key)
+            override suspend fun save(key: DraftKey, text: String, expectedVersion: Long): DraftSnapshot =
+                DraftSnapshot(HubScope("hub", "gen"), key, text, expectedVersion + 1)
+        }
+        val mainSender = object : MainConversationSender {
+            override val outbox = MutableStateFlow(emptyList<OutboxMessage>())
+            override suspend fun sendToMain(text: String, clientMessageId: String, draft: DraftSnapshot?) = Unit
+        }
+        val bindings = AssistantHostBindings(
+            identity = "test", management = management, drafts = drafts, coroutineScope = uiScope,
+            phoneToolsAvailable = false, machines = emptyList(), conversations = repository, mainSender = mainSender,
+            chatContent = { _, _ -> },
+        )
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                CompositionLocalProvider(
+                    LocalAssistantHost provides bindings,
+                    LocalAppFeedback provides feedback,
+                ) {
+                    val snapshot by repository.assistant.collectAsState()
+                    Box(Modifier.width(400.dp).height(1200.dp)) {
+                        AssistantSidebarContent(
+                            snapshot, repository, main.key, uiScope, demo = false,
+                            onOpen = {}, onAction = {}, onSettings = {},
+                            onInbox = {}, onKnowledge = {}, onTodos = {}, todoCount = 0, showTodos = false,
+                            inboxCount = 0, settingsCount = 0, settingsDot = false, settingsBadge = null,
+                            pages = emptyList(), onPage = {}, onRetired = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        rule.waitForIdle()
+        rule.onAllNodesWithContentDescription("Chat actions")[0].performClick()
+        rule.onNodeWithText("Archive").performClick()
+        rule.waitUntil(5_000) { refreshEntered.get() }
+        assertEquals(listOf(first.key), archivedCalls)
+
+        // Release refresh; the already-projected archived snapshot converges and commit() clears the mask with the
+        // current open list. Pump the main queue so the whole chain, including the main-dispatcher commit, settles.
+        refreshGate.complete(Unit)
+        rule.waitForIdle()
+        rule.waitForIdle()
+        rule.onAllNodesWithText(first.title!!).assertCountEquals(0)
+
+        // Another device restores the conversation. The row must reappear immediately instead of staying masked.
+        rule.runOnIdle {
+            snapshotState.value = AssistantSnapshot(
+                mainSession = main.key,
+                conversations = listOf(main, first.copy(archived = false, updatedAt = "2026-12-23T12:00:00Z")),
+                manager = choice.manager,
+                managerId = choice.shown,
+            )
+        }
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithText(first.title!!).fetchSemanticsNodes().size == 1
+        }
+        rule.onAllNodesWithText(first.title!!).assertCountEquals(1)
+
+        // The archiving guard must no longer swallow the second gesture: archiving the reappeared row emits again.
+        rule.onAllNodesWithContentDescription("Chat actions")[0].performClick()
+        rule.onNodeWithText("Archive").performClick()
+        rule.waitUntil(5_000) { archivedCalls.size == 2 }
+        assertEquals(listOf(first.key, first.key), archivedCalls)
     }
 
     @Test

@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantManagement
@@ -47,6 +49,12 @@ internal class ConversationArchiveCoordinator(
     private val feedback: AppFeedback?,
     private val toast: JToastState,
     private val presentError: (Exception) -> Unit,
+    /**
+     * The context every view interaction and error callback resumes on. Production passes the main dispatcher because
+     * [scope] is the hub-backed multi-thread IO scope; plain coroutine tests leave [EmptyCoroutineContext] so the
+     * callbacks stay on the test scheduler.
+     */
+    private val uiContext: CoroutineContext = EmptyCoroutineContext,
 ) {
     /** The view-mask and navigation effects one archive gesture asks its host to perform. */
     internal class Interaction(
@@ -72,7 +80,7 @@ internal class ConversationArchiveCoordinator(
         val isShowing: (SessionKey?) -> Boolean = { true },
     )
 
-    internal class Handle(
+    internal inner class Handle(
         val key: SessionKey,
         val generation: Long,
         val interaction: Interaction,
@@ -105,15 +113,27 @@ internal class ConversationArchiveCoordinator(
         /** Wait for this handle's archive write and, when an undo started, its undo write phase. */
         suspend fun awaitWritesSettled() {
             archiveWriteDone.await()
-            undoWriteDone?.await()
+            val undoDone = synchronized(stateLock) { undoWriteDone }
+            undoDone?.await()
         }
     }
 
+    private val stateLock = Any()
     private var nextGeneration: Long = 0L
     private val latestGeneration = HashMap<SessionKey, Long>()
     private val activeHandles = HashMap<SessionKey, Handle>()
 
-    private fun isCurrent(handle: Handle): Boolean = latestGeneration[handle.key] == handle.generation
+    private fun isCurrent(handle: Handle): Boolean = synchronized(stateLock) {
+        latestGeneration[handle.key] == handle.generation
+    }
+
+    private fun isCurrentAndNotUndone(handle: Handle): Boolean = synchronized(stateLock) {
+        latestGeneration[handle.key] == handle.generation && !handle.undoRequested
+    }
+
+    private fun completeUndoWriteDone(handle: Handle) {
+        synchronized(stateLock) { handle.undoWriteDone?.complete(Unit) }
+    }
 
     /** True when the snapshot has no live (present and unarchived) row for [key]: absent means archived. */
     private fun isArchivedIn(snapshot: AssistantSnapshot, key: SessionKey): Boolean =
@@ -126,10 +146,16 @@ internal class ConversationArchiveCoordinator(
         undoWord: String,
         interaction: Interaction,
     ): Handle {
-        val generation = ++nextGeneration
-        latestGeneration[key] = generation
-        val handle = Handle(key, generation, interaction)
-        val previous = activeHandles.put(key, handle)
+        // The coordinator scope may be multi-threaded (Dispatchers.IO), so the generation map and active-handle map
+        // are updated atomically with the handle registration. The supersede signal is completed after the lock is
+        // released so a woken coroutine can never re-enter the lock while this thread still holds it.
+        val (handle, previous) = synchronized(stateLock) {
+            val generation = ++nextGeneration
+            latestGeneration[key] = generation
+            val created = Handle(key, generation, interaction)
+            val prior = activeHandles.put(key, created)
+            created to prior
+        }
         previous?.supersededSignal?.complete(Unit)
         interaction.hide()
         haptics(Haptic.Tap)
@@ -144,15 +170,25 @@ internal class ConversationArchiveCoordinator(
 
     /** Undo the archive represented by [handle]; stale or repeated calls are no-ops. */
     fun undo(handle: Handle) {
-        if (handle.undoStarted || !isCurrent(handle)) return
-        handle.undoStarted = true
-        handle.undoRequested = true
+        // The check-and-register must be one atomic step against a finishing archive's finally cleanup; otherwise the
+        // cleanup could remove the undo's freshly re-registered handle and break same-key write serialization.
+        val accepted = synchronized(stateLock) {
+            if (handle.undoStarted || latestGeneration[handle.key] != handle.generation) {
+                false
+            } else {
+                handle.undoStarted = true
+                handle.undoRequested = true
+                handle.undoWriteDone = CompletableDeferred()
+                // Re-register even when runArchive already finished and removed itself, so an archive that starts while
+                // this undo is in flight finds this handle as `previous` and serializes behind undoWriteDone.
+                activeHandles[handle.key] = handle
+                true
+            }
+        }
+        if (!accepted) return
         handle.undoSignal.complete(Unit)
-        handle.undoWriteDone = CompletableDeferred()
-        // Re-register even when runArchive already finished and removed itself, so an archive that starts while this
-        // undo is in flight finds this handle as `previous` and serializes behind undoWriteDone.
-        activeHandles[handle.key] = handle
-        // Restore the row and, when the archive moved the open pane, bring the conversation back immediately.
+        // Restore the row and, when the archive moved the open pane, bring the conversation back immediately. These
+        // run on the caller's (main) thread; async coordinator callbacks resume on [uiContext].
         handle.interaction.reveal()
         if (handle.navigatedAway) handle.interaction.moveBack()
         scope.launch { runUndo(handle) }
@@ -174,6 +210,8 @@ internal class ConversationArchiveCoordinator(
     }
 
     private suspend fun runArchive(handle: Handle, previous: Handle?) {
+        // The outer finally settles every waiter signal no matter where cancellation or an exception lands, including
+        // cancellation while waiting on the predecessor's writes, so a successor or a paired undo can never hang.
         try {
             val api = management
             if (api == null) {
@@ -182,7 +220,9 @@ internal class ConversationArchiveCoordinator(
                 handle.beginRegistered.complete(Unit)
                 handle.archiveSettled.complete(false)
                 handle.archiveWriteDone.complete(Unit)
-                if (!handle.undoRequested && isCurrent(handle)) rollbackAfterFailure(handle, null)
+                withContext(uiContext) {
+                    if (isCurrentAndNotUndone(handle)) rollbackAfterFailure(handle, null)
+                }
                 return
             }
             // Order same-key writes: a successor must not POST its archive before the predecessor's undo/fence write
@@ -195,6 +235,7 @@ internal class ConversationArchiveCoordinator(
                 return
             }
             var finishArchive: suspend (Boolean) -> Unit = {}
+            var archiveError: Exception? = null
             try {
                 finishArchive = repository.beginConversationArchive(handle.key, archived = true)
                 handle.beginRegistered.complete(Unit)
@@ -204,25 +245,42 @@ internal class ConversationArchiveCoordinator(
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) { finishArchive(false) }
                 handle.archiveSettled.complete(false)
-                if (!handle.undoRequested && isCurrent(handle)) rollbackAfterFailure(handle, null)
+                // The rollback must itself be non-cancellable: the enclosing coroutine is already cancelled, so a
+                // plain withContext(uiContext) would throw before the mask is restored.
+                withContext(NonCancellable + uiContext) {
+                    if (isCurrentAndNotUndone(handle)) rollbackAfterFailure(handle, null)
+                }
                 throw cancelled
             } catch (error: Exception) {
                 finishArchive(false)
                 handle.archiveSettled.complete(false)
-                if (!handle.undoRequested && isCurrent(handle)) rollbackAfterFailure(handle, error)
-                return
+                archiveError = error
             } finally {
                 handle.beginRegistered.complete(Unit)
+                // Release the successor's write-ordering lock before the UI rollback and convergence wait.
                 handle.archiveWriteDone.complete(Unit)
             }
+            if (archiveError != null) {
+                withContext(uiContext) {
+                    if (isCurrentAndNotUndone(handle)) rollbackAfterFailure(handle, archiveError)
+                }
+                return
+            }
             // Undo or a newer archive took ownership of the row; this archive must not refresh or commit the mask.
-            if (handle.undoRequested || !isCurrent(handle)) return
+            if (!isCurrentAndNotUndone(handle)) return
             assistantAttempt { repository.refresh() }
             awaitArchivedOrSuperseded(handle)
-            if (!handle.undoRequested && isCurrent(handle)) handle.interaction.commit()
+            withContext(uiContext) {
+                if (isCurrentAndNotUndone(handle)) handle.interaction.commit()
+            }
         } finally {
-            if (!handle.undoRequested && activeHandles[handle.key] === handle) {
-                activeHandles.remove(handle.key)
+            handle.beginRegistered.complete(Unit)
+            handle.archiveSettled.complete(false)
+            handle.archiveWriteDone.complete(Unit)
+            synchronized(stateLock) {
+                if (!handle.undoRequested && activeHandles[handle.key] === handle) {
+                    activeHandles.remove(handle.key)
+                }
             }
         }
     }
@@ -268,7 +326,7 @@ internal class ConversationArchiveCoordinator(
         try {
             val api = management
             if (api == null) {
-                handle.undoWriteDone?.complete(Unit)
+                completeUndoWriteDone(handle)
                 return
             }
             var undoError: Exception? = null
@@ -308,7 +366,7 @@ internal class ConversationArchiveCoordinator(
                     }
                 }
             } finally {
-                handle.undoWriteDone?.complete(Unit)
+                completeUndoWriteDone(handle)
             }
 
             // A newer archive owns the key now: never touch masks, navigation or errors from this stale undo.
@@ -320,29 +378,45 @@ internal class ConversationArchiveCoordinator(
 
             // The unarchive POST failed. Re-apply the mask and move off it, then reconcile against the authoritative
             // snapshot instead of waiting on a convergence that may never arrive (the hub can already be restored).
-            handle.interaction.hide()
-            if (handle.navigatedAway && handle.interaction.isActive()) {
-                handle.movedTo = handle.interaction.moveAway()
+            // Every view/navigator/toast side effect resumes on the main thread; re-check currency inside the block
+            // because a supersede can land while the dispatch is queued.
+            withContext(uiContext) {
+                if (!isCurrent(handle)) return@withContext
+                handle.interaction.hide()
+                if (handle.navigatedAway && handle.interaction.isActive()) {
+                    handle.movedTo = handle.interaction.moveAway()
+                }
+                presentError(undoError)
             }
-            presentError(undoError)
+            if (!isCurrent(handle)) return
             val refreshed = assistantAttempt { repository.refresh() }
             if (!isCurrent(handle)) return
             val current = repository.assistant.value
             when {
-                isArchivedIn(current, handle.key) -> handle.interaction.commit()
-                refreshed.isSuccess -> handle.interaction.reveal()
+                isArchivedIn(current, handle.key) -> withContext(uiContext) {
+                    if (isCurrent(handle)) handle.interaction.commit()
+                }
+                refreshed.isSuccess -> withContext(uiContext) {
+                    if (isCurrent(handle)) handle.interaction.reveal()
+                }
                 else -> {
                     // Offline and the local snapshot still shows the row live: wait for the next snapshot or for a
                     // re-archive to supersede this handle.
                     val next = awaitNextSnapshotOrSuperseded(handle)
                     if (next != null && isCurrent(handle)) {
-                        if (isArchivedIn(next, handle.key)) handle.interaction.commit()
-                        else handle.interaction.reveal()
+                        withContext(uiContext) {
+                            if (!isCurrent(handle)) return@withContext
+                            if (isArchivedIn(next, handle.key)) handle.interaction.commit()
+                            else handle.interaction.reveal()
+                        }
                     }
                 }
             }
         } finally {
-            if (activeHandles[handle.key] === handle) activeHandles.remove(handle.key)
+            completeUndoWriteDone(handle)
+            synchronized(stateLock) {
+                if (activeHandles[handle.key] === handle) activeHandles.remove(handle.key)
+            }
         }
     }
 

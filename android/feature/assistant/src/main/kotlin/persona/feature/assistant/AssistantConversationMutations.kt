@@ -3,6 +3,7 @@ package persona.feature.assistant
 import android.content.res.Resources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -43,6 +44,9 @@ internal class AssistantConversationMutations(
         feedback = feedback,
         toast = toast,
         presentError = { error -> failed(error) },
+        // The page scope can be a multi-thread IO scope; all mask/navigation/toast callbacks must stay on the main
+        // thread even though the write state machine runs on that scope (#33698 third-round P0).
+        uiContext = Dispatchers.Main.immediate,
     )
 
     fun archive(

@@ -288,7 +288,7 @@ fun AssistantSidebarContent(
             ConversationArchiveCoordinator.Interaction(
                 hide = { history.beginArchiving(session.key) },
                 reveal = { history.rollbackArchiving(session.key) },
-                commit = { history.commitArchiving(session.key) },
+                commit = { history.commitArchiving(session.key, repository.assistant.value.conversations) },
                 isActive = { latestConversationInFront.value && latestActive.value == session.key },
                 moveAway = {
                     val liveSnapshot = latestPreviewedSnapshot.value
