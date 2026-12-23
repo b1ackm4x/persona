@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -137,7 +138,7 @@ class ConversationArchiveCoordinatorTest {
 
         coord.archive(key, "Archived", "Undo", ui.interaction())
         runCurrent()
-        kotlinx.coroutines.test.advanceUntilIdle()
+        advanceUntilIdle()
 
         assertEquals(1, ui.hideCount)
         assertEquals(0, ui.revealCount)
@@ -193,7 +194,7 @@ class ConversationArchiveCoordinatorTest {
 
         gate.complete(Unit)
         runCurrent()
-        kotlinx.coroutines.test.advanceUntilIdle()
+        advanceUntilIdle()
 
         assertEquals(listOf(key), management.archives)
         assertEquals(listOf(key), management.unarchives)
@@ -220,7 +221,7 @@ class ConversationArchiveCoordinatorTest {
 
         gate.complete(Unit)
         runCurrent()
-        kotlinx.coroutines.test.advanceUntilIdle()
+        advanceUntilIdle()
 
         assertTrue(management.unarchives.isEmpty())
         assertTrue(errors.isEmpty())
@@ -237,12 +238,12 @@ class ConversationArchiveCoordinatorTest {
 
         val handle = coord.archive(key, "Archived", "Undo", ui.interaction())
         runCurrent()
-        kotlinx.coroutines.test.advanceUntilIdle()
+        advanceUntilIdle()
         assertEquals(1, ui.commitCount)
 
         coord.undo(handle)
         runCurrent()
-        kotlinx.coroutines.test.advanceUntilIdle()
+        advanceUntilIdle()
 
         assertEquals(listOf(key), management.unarchives)
         assertEquals(1, errors.size)
@@ -256,12 +257,12 @@ class ConversationArchiveCoordinatorTest {
         val coord = coordinator(this, repo, management, JToastState())
         val handle = coord.archive(key, "Archived", "Undo", Ui().interaction())
         runCurrent()
-        kotlinx.coroutines.test.advanceUntilIdle()
+        advanceUntilIdle()
 
         coord.undo(handle)
         coord.undo(handle)
         runCurrent()
-        kotlinx.coroutines.test.advanceUntilIdle()
+        advanceUntilIdle()
 
         assertEquals(1, management.unarchives.size)
     }
