@@ -643,9 +643,9 @@ class ConversationArchiveCoordinatorTest {
 
     @Test
     fun reArchiveDuringInFlightUndoSerializesWritesAndPreventsStaleCommitOrHide() = runTest {
-        val unarchiveGate = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
         val management = RecordingManagement().apply {
-            unarchiveGate = unarchiveGate
+            unarchiveGate = gate
             unarchiveError = IOException("unarchive down")
         }
         val repo = RecordingRepository(snapshotWithKey())
@@ -674,7 +674,7 @@ class ConversationArchiveCoordinatorTest {
         assertEquals(1, management.archives.size)
         assertEquals(0, ui2.commitCount)
 
-        unarchiveGate.complete(Unit)
+        gate.complete(Unit)
         runCurrent()
         advanceUntilIdle()
 
