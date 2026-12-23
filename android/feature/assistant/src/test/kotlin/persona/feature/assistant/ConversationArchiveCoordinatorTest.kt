@@ -41,6 +41,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The archive/undo state machine's race and rollback guarantees (#33698). These run on a test scheduler with fakes so
@@ -777,14 +778,20 @@ class ConversationArchiveCoordinatorTest {
             assertFalse(handleTwo.archiveWriteDone.isCompleted)
 
             job.cancel()
+            // Cancellation's NonCancellable cleanup runs on Dispatchers.Default threads, so wait for both handles'
+            // write barriers before reading their settled values instead of racing the finally blocks.
             withTimeout(5_000) { handleTwo.archiveWriteDone.await() }
+            withTimeout(5_000) { handleOne.archiveWriteDone.await() }
+            val handleTwoSettled = withTimeout(5_000) { handleTwo.archiveSettled.await() }
+            val handleOneSettled = withTimeout(5_000) { handleOne.archiveSettled.await() }
 
             assertTrue(handleTwo.beginRegistered.isCompleted)
             assertTrue(handleTwo.archiveSettled.isCompleted)
-            assertEquals(false, handleTwo.archiveSettled.getCompleted())
+            assertFalse(handleTwoSettled)
             assertTrue(handleTwo.archiveWriteDone.isCompleted)
             assertTrue(handleOne.beginRegistered.isCompleted)
             assertTrue(handleOne.archiveSettled.isCompleted)
+            assertFalse(handleOneSettled)
             assertTrue(handleOne.archiveWriteDone.isCompleted)
         } finally {
             job.cancel()
@@ -796,11 +803,14 @@ class ConversationArchiveCoordinatorTest {
         // Production topology: the coordinator scope is the hub-backed multi-thread Dispatchers.IO scope while the
         // view callbacks must run on a single main-like dispatcher. A dedicated single-thread executor names its
         // thread "archive-ui-test" so every callback's thread can be asserted exactly.
-        val uiExecutor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "archive-ui-test") }
+        val uiThread = AtomicReference<Thread>()
+        val uiExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "archive-ui-test").also { created -> uiThread.set(created) }
+        }
         val uiDispatcher = uiExecutor.asCoroutineDispatcher()
         val uncaught = ConcurrentLinkedQueue<Throwable>()
         val reportedErrors = ConcurrentLinkedQueue<Throwable>()
-        val eventThreads = Collections.synchronizedList(ArrayList<Pair<String, String>>())
+        val eventThreads = Collections.synchronizedList(ArrayList<Triple<String, Thread, String>>())
         val eventCount = AtomicInteger(0)
         val ioScope = CoroutineScope(
             SupervisorJob() + Dispatchers.Default +
@@ -827,7 +837,8 @@ class ConversationArchiveCoordinatorTest {
             feedback = null,
             toast = JToastState(),
             presentError = { error ->
-                eventThreads += "presentError" to Thread.currentThread().name
+                val currentThread = Thread.currentThread()
+                eventThreads += Triple("presentError", currentThread, currentThread.name)
                 eventCount.incrementAndGet()
                 reportedErrors += error
             },
@@ -835,7 +846,8 @@ class ConversationArchiveCoordinatorTest {
         )
 
         fun record(event: String) {
-            eventThreads += event to Thread.currentThread().name
+            val currentThread = Thread.currentThread()
+            eventThreads += Triple(event, currentThread, currentThread.name)
             eventCount.incrementAndGet()
         }
 
@@ -908,7 +920,14 @@ class ConversationArchiveCoordinatorTest {
             ).forEach { event ->
                 assertTrue("expected callback $event to run", event in observed)
             }
-            val wrongThreads = records.filter { it.second != "archive-ui-test" }
+            val expectedUiThread = uiThread.get()
+            assertTrue("ui executor thread was never started", expectedUiThread != null)
+            // Coroutine debug decoration may rename the thread to "archive-ui-test @coroutine#<n>"; object identity
+            // strictly proves every callback ran on the executor's single worker regardless of that suffix.
+            val wrongThreads = records.filter { record ->
+                record.second !== expectedUiThread ||
+                    record.third.substringBefore(" @coroutine#") != "archive-ui-test"
+            }
             assertTrue(
                 "callbacks must run on the single UI thread, got: $wrongThreads",
                 wrongThreads.isEmpty(),
