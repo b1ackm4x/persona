@@ -524,10 +524,26 @@ private class AssistantPageContext(
 
     fun archive(session: Session) {
         if (session.key in view.archived.value) return
+        val key = session.key
+        val undoWords = resources.getString(R.string.assistant_archive_undo)
         mutations.archive(
-            session, archivedWords,
-            hide = { view.archived.value = view.archived.value + session.key; history.cancelRestore(session.key) },
-            restore = { view.archived.value = view.archived.value - session.key },
+            session, archivedWords, undoWords,
+            ConversationArchiveCoordinator.Interaction(
+                hide = {
+                    view.archived.value = view.archived.value + key
+                    history.cancelRestore(key)
+                },
+                reveal = { view.archived.value = view.archived.value - key },
+                commit = { view.archived.value = view.archived.value - key },
+                isActive = { active == key },
+                moveAway = {
+                    val target = nextArchiveTargetKey(
+                        archiveOrderedKeys(snapshot.conversations), key, snapshot.mainSession,
+                    )
+                    if (target != null) openConversation(target) else openMain()
+                },
+                moveBack = { openConversation(key) },
+            ),
         )
     }
 

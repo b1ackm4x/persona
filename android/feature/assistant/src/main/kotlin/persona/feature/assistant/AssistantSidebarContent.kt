@@ -12,9 +12,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantManagerChoice
@@ -220,35 +218,26 @@ fun AssistantSidebarContent(
         onFailure = { failure = it },
     )
     fun performArchive(session: Session) {
-        val target = management?.takeUnless { demo } ?: return
+        if (management?.takeUnless { demo } == null) return
         if (session.key in history.archiving) return
-        history.beginArchiving(session.key)
-        // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
-        haptics(persona.core.designsystem.Haptic.Tap)
-        operationScope.launch {
-            var finishArchive: suspend (Boolean) -> Unit = {}
-            val wrote = try {
-                finishArchive = repository.beginConversationArchive(session.key, archived = true)
-                target.archiveConversation(session.key)
-                finishArchive(true)
-                feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
-                true
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { finishArchive(false) }
-                history.rollbackArchiving(session.key)
-                throw cancelled
-            } catch (error: Exception) {
-                finishArchive(false)
-                history.rollbackArchiving(session.key)
-                failed(error)
-                false
-            }
-            if (wrote) {
-                // Archiving only hides the row; End below is what retires an open conversation.
-                assistantAttempt { repository.refresh() }
-                history.commitArchiving(session.key)
-            }
-        }
+        // One state machine and Undo path for the standalone sidebar and the page root (#33698).
+        mutations.archive(
+            session, archivedWords, resources.getString(R.string.assistant_archive_undo),
+            ConversationArchiveCoordinator.Interaction(
+                hide = { history.beginArchiving(session.key) },
+                reveal = { history.rollbackArchiving(session.key) },
+                commit = { history.commitArchiving(session.key) },
+                isActive = { active == session.key },
+                moveAway = {
+                    val target = nextArchiveTargetKey(
+                        archiveOrderedKeys(received.conversations), session.key, received.mainSession,
+                    )
+                    if (target != null) onOpen(target)
+                    else onAction(AssistantSidebarAction.MainConversation)
+                },
+                moveBack = { onOpen(session.key) },
+            ),
+        )
     }
     val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
         received.copy(conversationOrder = conversationArrangeUi.order)

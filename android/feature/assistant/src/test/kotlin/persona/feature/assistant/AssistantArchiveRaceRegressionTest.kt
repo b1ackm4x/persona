@@ -61,6 +61,7 @@ import persona.core.contracts.api.Run
 import persona.core.contracts.api.ScheduledTask
 import persona.core.designsystem.AppFeedback
 import persona.core.designsystem.AppStyle
+import persona.core.designsystem.FeedbackAction
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.LocalAppFeedback
 import persona.core.designsystem.LocalHomeDrawer
@@ -187,6 +188,10 @@ class AssistantArchiveRaceRegressionTest {
                 notices += message to style
                 return true
             }
+            override fun notice(message: String, action: FeedbackAction, style: FeedbackStyle): Boolean {
+                notices += message to style
+                return true
+            }
         }
         val drafts = object : DraftRepository {
             override fun observe(key: DraftKey): Flow<DraftSnapshot> =
@@ -269,11 +274,12 @@ class AssistantArchiveRaceRegressionTest {
             }
         }
 
-        // 1. Gentle swipe left reveals the Archive button without archiving or opening the conversation.
+        // 1. Gentle swipe left reveals the Archive button without archiving or opening the conversation. Moved slowly so
+        // it stays below the decisive high-speed flick threshold (#33698).
         rule.onNode(hasText(first.title!!) and hasClickAction()).performTouchInput {
             val y = centerY
             down(Offset(width * 0.80f, y))
-            repeat(6) { moveBy(Offset(-width * 0.35f / 6f, 0f), delayMillis = 16) }
+            repeat(6) { moveBy(Offset(-width * 0.35f / 6f, 0f), delayMillis = 100) }
             up()
         }
         rule.waitForIdle()
@@ -296,7 +302,7 @@ class AssistantArchiveRaceRegressionTest {
         rule.onNode(hasText(first.title!!) and hasClickAction()).performTouchInput {
             val y = centerY
             down(Offset(width * 0.80f, y))
-            repeat(6) { moveBy(Offset(-width * 0.35f / 6f, 0f), delayMillis = 16) }
+            repeat(6) { moveBy(Offset(-width * 0.35f / 6f, 0f), delayMillis = 100) }
             up()
         }
         rule.waitForIdle()
