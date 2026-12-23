@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,6 +29,12 @@ import persona.core.designsystem.UndoToastMillis
  * proof: it restores the row and selection at once and, when the archive is still in flight, waits for it to settle
  * before deciding whether an unarchive call is needed. The repository's own archive fencing orders the matching
  * `beginConversationArchive` intents, so an undo that lands while the archive POST is pending replaces that intent.
+ *
+ * Every gesture for one [SessionKey] carries a monotonic [Handle.generation]. A newer archive supersedes older
+ * handles: stale coroutines stop touching masks, navigation and errors. Write phases for the same key are serialized
+ * through [Handle.archiveWriteDone] / [Handle.undoWriteDone] so archive and unarchive POSTs can never overtake each
+ * other. A failed unarchive reconciles against the authoritative snapshot instead of waiting on a convergence that
+ * can never become true when the hub already restored the conversation.
  *
  * The class is free of Android `Resources` and Compose state: the host supplies the words, the masks and the navigation,
  * which lets the state machine run in a plain coroutine test.
@@ -66,19 +74,50 @@ internal class ConversationArchiveCoordinator(
 
     internal class Handle(
         val key: SessionKey,
+        val generation: Long,
         val interaction: Interaction,
     ) {
         /** Completes once the archive's `beginConversationArchive(key, true)` has registered its fence. */
         val beginRegistered = CompletableDeferred<Unit>()
         /** `true` once the archive hub call and its finisher settled successfully; `false` on failure/cancellation. */
         val archiveSettled = CompletableDeferred<Boolean>()
+        /**
+         * Completes when the archive write phase (fence + archive POST + finisher) settled. It deliberately excludes
+         * the refresh and convergence wait so a successor can order its write behind this one without waiting on UI
+         * convergence.
+         */
+        val archiveWriteDone = CompletableDeferred<Unit>()
+
+        /** Completes when the undo write/fence phase settled; created synchronously by [ConversationArchiveCoordinator.undo]. */
+        @Volatile var undoWriteDone: CompletableDeferred<Unit>? = null
+
+        /** Completed synchronously by undo to wake an in-flight archive convergence wait immediately. */
+        val undoSignal = CompletableDeferred<Unit>()
+        /** Completed when a newer archive for the same key supersedes this handle. */
+        val supersededSignal = CompletableDeferred<Unit>()
 
         @Volatile var undoRequested: Boolean = false
         @Volatile var undoStarted: Boolean = false
         @Volatile var navigatedAway: Boolean = false
         /** The key [Interaction.moveAway] landed on, used to detect whether the user later navigated elsewhere. */
         @Volatile var movedTo: SessionKey? = null
+
+        /** Wait for this handle's archive write and, when an undo started, its undo write phase. */
+        suspend fun awaitWritesSettled() {
+            archiveWriteDone.await()
+            undoWriteDone?.await()
+        }
     }
+
+    private var nextGeneration: Long = 0L
+    private val latestGeneration = HashMap<SessionKey, Long>()
+    private val activeHandles = HashMap<SessionKey, Handle>()
+
+    private fun isCurrent(handle: Handle): Boolean = latestGeneration[handle.key] == handle.generation
+
+    /** True when the snapshot has no live (present and unarchived) row for [key]: absent means archived. */
+    private fun isArchivedIn(snapshot: AssistantSnapshot, key: SessionKey): Boolean =
+        snapshot.conversations.none { it.key == key && !it.archived }
 
     /** Start one optimistic archive. Returns the handle the Undo action closes over. */
     fun archive(
@@ -87,7 +126,11 @@ internal class ConversationArchiveCoordinator(
         undoWord: String,
         interaction: Interaction,
     ): Handle {
-        val handle = Handle(key, interaction)
+        val generation = ++nextGeneration
+        latestGeneration[key] = generation
+        val handle = Handle(key, generation, interaction)
+        val previous = activeHandles.put(key, handle)
+        previous?.supersededSignal?.complete(Unit)
         interaction.hide()
         haptics(Haptic.Tap)
         if (interaction.isActive()) {
@@ -95,15 +138,20 @@ internal class ConversationArchiveCoordinator(
             handle.movedTo = interaction.moveAway()
         }
         showUndoNotice(handle, archivedWord, undoWord)
-        scope.launch { runArchive(handle) }
+        scope.launch { runArchive(handle, previous) }
         return handle
     }
 
-    /** Undo the archive represented by [handle]; safe to invoke twice, the second call is a no-op. */
+    /** Undo the archive represented by [handle]; stale or repeated calls are no-ops. */
     fun undo(handle: Handle) {
-        if (handle.undoStarted) return
+        if (handle.undoStarted || !isCurrent(handle)) return
         handle.undoStarted = true
         handle.undoRequested = true
+        handle.undoSignal.complete(Unit)
+        handle.undoWriteDone = CompletableDeferred()
+        // Re-register even when runArchive already finished and removed itself, so an archive that starts while this
+        // undo is in flight finds this handle as `previous` and serializes behind undoWriteDone.
+        activeHandles[handle.key] = handle
         // Restore the row and, when the archive moved the open pane, bring the conversation back immediately.
         handle.interaction.reveal()
         if (handle.navigatedAway) handle.interaction.moveBack()
@@ -125,39 +173,58 @@ internal class ConversationArchiveCoordinator(
         }
     }
 
-    private suspend fun runArchive(handle: Handle) {
-        val api = management
-        if (api == null) {
-            // No hub write is possible: settle the waits and roll the optimistic mask back. The production caller guards
-            // this, but keeping the state machine sound on its own avoids a stuck row if it is ever reused.
-            handle.beginRegistered.complete(Unit)
-            handle.archiveSettled.complete(false)
-            if (!handle.undoRequested) rollbackAfterFailure(handle, null)
-            return
-        }
-        var finishArchive: suspend (Boolean) -> Unit = {}
+    private suspend fun runArchive(handle: Handle, previous: Handle?) {
         try {
-            finishArchive = repository.beginConversationArchive(handle.key, archived = true)
-            handle.beginRegistered.complete(Unit)
-            api.archiveConversation(handle.key)
-            finishArchive(true)
-            handle.archiveSettled.complete(true)
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { finishArchive(false) }
-            handle.archiveSettled.complete(false)
-            if (!handle.undoRequested) rollbackAfterFailure(handle, null)
-            throw cancelled
-        } catch (error: Exception) {
-            finishArchive(false)
-            handle.archiveSettled.complete(false)
-            if (!handle.undoRequested) rollbackAfterFailure(handle, error)
-            return
+            val api = management
+            if (api == null) {
+                // No hub write is possible: settle the waits and roll the optimistic mask back. The production caller
+                // guards this, but keeping the state machine sound on its own avoids a stuck row if it is ever reused.
+                handle.beginRegistered.complete(Unit)
+                handle.archiveSettled.complete(false)
+                handle.archiveWriteDone.complete(Unit)
+                if (!handle.undoRequested && isCurrent(handle)) rollbackAfterFailure(handle, null)
+                return
+            }
+            // Order same-key writes: a successor must not POST its archive before the predecessor's undo/fence write
+            // settled. Only write phases are awaited, so convergence waits cannot deadlock the successor.
+            previous?.awaitWritesSettled()
+            if (!isCurrent(handle)) {
+                handle.beginRegistered.complete(Unit)
+                handle.archiveSettled.complete(false)
+                handle.archiveWriteDone.complete(Unit)
+                return
+            }
+            var finishArchive: suspend (Boolean) -> Unit = {}
+            try {
+                finishArchive = repository.beginConversationArchive(handle.key, archived = true)
+                handle.beginRegistered.complete(Unit)
+                api.archiveConversation(handle.key)
+                finishArchive(true)
+                handle.archiveSettled.complete(true)
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable) { finishArchive(false) }
+                handle.archiveSettled.complete(false)
+                if (!handle.undoRequested && isCurrent(handle)) rollbackAfterFailure(handle, null)
+                throw cancelled
+            } catch (error: Exception) {
+                finishArchive(false)
+                handle.archiveSettled.complete(false)
+                if (!handle.undoRequested && isCurrent(handle)) rollbackAfterFailure(handle, error)
+                return
+            } finally {
+                handle.beginRegistered.complete(Unit)
+                handle.archiveWriteDone.complete(Unit)
+            }
+            // Undo or a newer archive took ownership of the row; this archive must not refresh or commit the mask.
+            if (handle.undoRequested || !isCurrent(handle)) return
+            assistantAttempt { repository.refresh() }
+            awaitArchivedOrSuperseded(handle)
+            if (!handle.undoRequested && isCurrent(handle)) handle.interaction.commit()
+        } finally {
+            if (!handle.undoRequested && activeHandles[handle.key] === handle) {
+                activeHandles.remove(handle.key)
+            }
         }
-        // Undo took ownership of the row and the fence; the archive coroutine must not commit or refresh the mask.
-        if (handle.undoRequested) return
-        assistantAttempt { repository.refresh() }
-        awaitArchivedConvergence(handle.key)
-        if (!handle.undoRequested) handle.interaction.commit()
     }
 
     private fun rollbackAfterFailure(handle: Handle, error: Exception?) {
@@ -169,57 +236,134 @@ internal class ConversationArchiveCoordinator(
         if (error != null) presentError(error)
     }
 
-    private suspend fun awaitArchivedConvergence(key: SessionKey) {
-        val converged: (persona.core.contracts.api.AssistantSnapshot) -> Boolean = { snapshot ->
-            snapshot.conversations.none { it.key == key && !it.archived }
+    /**
+     * Wait until the authoritative snapshot shows [key] archived, undo is requested, or a newer archive supersedes
+     * this handle. The three waits race; whichever settles first wakes the caller and the sibling coroutines are
+     * cancelled. No experimental `select` API is used.
+     */
+    private suspend fun awaitArchivedOrSuperseded(handle: Handle) = coroutineScope {
+        val settled = CompletableDeferred<Unit>()
+        val archivedJob = launch {
+            repository.assistant.first { snapshot -> isArchivedIn(snapshot, handle.key) }
+            settled.complete(Unit)
         }
-        if (converged(repository.assistant.value)) return
-        repository.assistant.first(converged)
+        val undoJob = launch {
+            handle.undoSignal.await()
+            settled.complete(Unit)
+        }
+        val supersededJob = launch {
+            handle.supersededSignal.await()
+            settled.complete(Unit)
+        }
+        try {
+            settled.await()
+        } finally {
+            archivedJob.cancel()
+            undoJob.cancel()
+            supersededJob.cancel()
+        }
     }
 
     private suspend fun runUndo(handle: Handle) {
-        val api = management ?: return
-        // Let the archive's optimistic fence register first so this unarchive intent supersedes it in order.
-        handle.beginRegistered.await()
-        var finishUnarchive: suspend (Boolean) -> Unit = {}
         try {
-            finishUnarchive = repository.beginConversationArchive(handle.key, archived = false)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // The row is already revealed by the immediate undo; without a fence there is nothing to roll back.
-            return
-        }
-        val archiveSucceeded = handle.archiveSettled.await()
-        if (!archiveSucceeded) {
-            // The archive never landed on the hub, so the conversation is still open: keep the optimistic restore and
-            // settle the replacement fence quietly. The task requires no error toast in this race.
-            finishUnarchive(true)
-            assistantAttempt { repository.refresh() }
-            return
-        }
-        try {
-            api.unarchiveConversation(handle.key)
-            finishUnarchive(true)
-            assistantAttempt { repository.refresh() }
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
-                finishUnarchive(false)
-                assistantAttempt { repository.refresh() }
+            val api = management
+            if (api == null) {
+                handle.undoWriteDone?.complete(Unit)
+                return
             }
-            throw cancelled
-        } catch (error: Exception) {
-            finishUnarchive(false)
-            // The hub still has the conversation archived: re-apply the mask and move off it, then re-converge the
-            // repository so a failed rollback fence cannot leave a local archived=false drift or a leaked mask.
+            var undoError: Exception? = null
+            var archiveSucceeded = false
+            var fenceRegistered = false
+            try {
+                // Let the archive's optimistic fence register first so this unarchive intent supersedes it in order.
+                handle.beginRegistered.await()
+                var finishUnarchive: suspend (Boolean) -> Unit = {}
+                try {
+                    finishUnarchive = repository.beginConversationArchive(handle.key, archived = false)
+                    fenceRegistered = true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // The row is already revealed by the immediate undo; without a fence there is nothing to roll back.
+                    return
+                }
+                archiveSucceeded = handle.archiveSettled.await()
+                if (!archiveSucceeded) {
+                    // The archive never landed on the hub, so the conversation is still open: settle the replacement
+                    // fence quietly. The task requires no error toast in this race.
+                    if (fenceRegistered) finishUnarchive(true)
+                } else {
+                    try {
+                        api.unarchiveConversation(handle.key)
+                        finishUnarchive(true)
+                    } catch (cancelled: CancellationException) {
+                        withContext(NonCancellable) {
+                            finishUnarchive(false)
+                            assistantAttempt { repository.refresh() }
+                        }
+                        throw cancelled
+                    } catch (error: Exception) {
+                        finishUnarchive(false)
+                        undoError = error
+                    }
+                }
+            } finally {
+                handle.undoWriteDone?.complete(Unit)
+            }
+
+            // A newer archive owns the key now: never touch masks, navigation or errors from this stale undo.
+            if (!isCurrent(handle)) return
+            if (undoError == null) {
+                assistantAttempt { repository.refresh() }
+                return
+            }
+
+            // The unarchive POST failed. Re-apply the mask and move off it, then reconcile against the authoritative
+            // snapshot instead of waiting on a convergence that may never arrive (the hub can already be restored).
             handle.interaction.hide()
             if (handle.navigatedAway && handle.interaction.isActive()) {
                 handle.movedTo = handle.interaction.moveAway()
             }
-            presentError(error)
-            assistantAttempt { repository.refresh() }
-            awaitArchivedConvergence(handle.key)
-            handle.interaction.commit()
+            presentError(undoError)
+            val refreshed = assistantAttempt { repository.refresh() }
+            if (!isCurrent(handle)) return
+            val current = repository.assistant.value
+            when {
+                isArchivedIn(current, handle.key) -> handle.interaction.commit()
+                refreshed.isSuccess -> handle.interaction.reveal()
+                else -> {
+                    // Offline and the local snapshot still shows the row live: wait for the next snapshot or for a
+                    // re-archive to supersede this handle.
+                    val next = awaitNextSnapshotOrSuperseded(handle)
+                    if (next != null && isCurrent(handle)) {
+                        if (isArchivedIn(next, handle.key)) handle.interaction.commit()
+                        else handle.interaction.reveal()
+                    }
+                }
+            }
+        } finally {
+            if (activeHandles[handle.key] === handle) activeHandles.remove(handle.key)
+        }
+    }
+
+    /**
+     * Wait for the next repository snapshot emission or supersession. Returns the new snapshot, or null when the
+     * handle was superseded first.
+     */
+    private suspend fun awaitNextSnapshotOrSuperseded(handle: Handle): AssistantSnapshot? = coroutineScope {
+        val next = CompletableDeferred<AssistantSnapshot?>()
+        val snapshotJob = launch {
+            next.complete(repository.assistant.drop(1).first())
+        }
+        val supersededJob = launch {
+            handle.supersededSignal.await()
+            next.complete(null)
+        }
+        try {
+            next.await()
+        } finally {
+            snapshotJob.cancel()
+            supersededJob.cancel()
         }
     }
 }
@@ -244,7 +388,7 @@ internal fun archiveOrderedKeys(conversations: List<Session>): List<SessionKey> 
 
 /**
  * The sidebar's real visual order for archive navigation (#33698 P0-2): Directions, Pinned, browser-style sidebar
- * groups, then Others/Recent. The raw hub array is neither sorted nor filtered, so routing through
+ * groups, Recent, then Others/All chats. The raw hub array is neither sorted nor filtered, so routing through
  * [orthogonalConversationGroups] matches what the user actually sees.
  *
  * [archivedKey] itself is retained in the result so [nextArchiveTargetKey] can locate its position and pick the row
@@ -257,6 +401,7 @@ internal fun archiveVisibleOrderKeys(
     archivedKey: SessionKey,
     excludedKeys: Set<SessionKey> = emptySet(),
     conversationTreeEnabled: Boolean = false,
+    activeTag: String? = null,
 ): List<SessionKey> {
     val background = snapshot.backgroundSupervisor?.takeIf(String::isNotBlank)
     val hiddenOthers = excludedKeys - archivedKey
@@ -269,7 +414,7 @@ internal fun archiveVisibleOrderKeys(
         cleaned,
         query = "",
         words = words,
-        activeTag = null,
+        activeTag = activeTag,
         conversationTreeEnabled = conversationTreeEnabled,
     )
     val externalIds = groups.externalDirections.keys
@@ -284,6 +429,9 @@ internal fun archiveVisibleOrderKeys(
     groups.directions.forEach(::add)
     groups.pinned.forEach(::add)
     groups.sidebarGroups.forEach { section -> section.items.forEach(::add) }
+    // Recent is rendered before the folded All-chats Others section; adding it first also deduplicates those rows
+    // when the broader `others` list is walked below.
+    groups.recent.forEach(::add)
     groups.others.forEach(::add)
     return ordered
 }

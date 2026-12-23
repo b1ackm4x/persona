@@ -56,6 +56,7 @@ import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantRepository
+import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.AssistantReadinessFeature
 import persona.core.contracts.api.ReadinessSuggestion
 import persona.core.contracts.api.ReadinessStep
@@ -404,6 +405,30 @@ private fun rememberAssistantSessionViewState(
     )
 }
 
+/** Stable latest-value holders for archive callbacks that outlive the click-time composition (#33698 P1-1). */
+private class AssistantArchiveLatest(
+    val main: State<SessionKey?>,
+    val previewedSnapshot: State<AssistantSnapshot>,
+    val words: State<ConversationWords>,
+    val conversationTreeEnabled: State<Boolean>,
+    val mainMessages: State<List<persona.core.contracts.api.OutboxMessage>>,
+)
+
+@Composable
+private fun rememberAssistantArchiveLatest(
+    mainSession: SessionKey?,
+    previewedSnapshot: AssistantSnapshot,
+    words: ConversationWords,
+    conversationTreeEnabled: Boolean,
+    mainMessages: List<persona.core.contracts.api.OutboxMessage>,
+): AssistantArchiveLatest = AssistantArchiveLatest(
+    main = rememberUpdatedState(mainSession),
+    previewedSnapshot = rememberUpdatedState(previewedSnapshot),
+    words = rememberUpdatedState(words),
+    conversationTreeEnabled = rememberUpdatedState(conversationTreeEnabled),
+    mainMessages = rememberUpdatedState(mainMessages),
+)
+
 @Stable
 private class AssistantPageContext(
     val inputs: AssistantScreenInputs,
@@ -455,6 +480,10 @@ private class AssistantPageContext(
     val needsRoom: NeedsRoom,
     val focusTarget: State<ChatComposerState>,
     val latestMain: State<SessionKey?>,
+    val latestPreviewedSnapshot: State<AssistantSnapshot>,
+    val latestWords: State<ConversationWords>,
+    val latestConversationTreeEnabled: State<Boolean>,
+    val latestMainMessages: State<List<persona.core.contracts.api.OutboxMessage>>,
     val hubFeatures: Set<String> = emptySet(),
     val swarmBoardFilter: MutableState<persona.feature.chat.SwarmBoardFilter?>,
     val swarmTarget: persona.feature.chat.SwarmBoardTarget? = null,
@@ -538,20 +567,40 @@ private class AssistantPageContext(
                 isActive = { active == key },
                 moveAway = {
                     // Match the sidebar's visual order and skip other optimistic masks/tombstones so a fast second
-                    // archive cannot route back into the conversation just archived (#33698 P0-2).
+                    // archive cannot route back into the conversation just archived (#33698 P0-2). The async callback
+                    // reads the latest composition state through remembered holders instead of capturing stale values.
+                    val liveSnapshot = latestPreviewedSnapshot.value
+                    val mainKey = latestMain.value
+                    val taggedSnapshot = liveSnapshot.copy(conversations = history.tagged(liveSnapshot.conversations))
                     val orderedKeys = archiveVisibleOrderKeys(
-                        snapshot = snapshot,
-                        words = words,
+                        snapshot = taggedSnapshot,
+                        words = latestWords.value,
                         archivedKey = key,
                         excludedKeys = view.archived.value + history.deleted,
-                        conversationTreeEnabled = conversationPreparation.groups.conversationTreeEnabled,
+                        conversationTreeEnabled = latestConversationTreeEnabled.value,
+                        activeTag = history.activeTag,
                     )
-                    val target = nextArchiveTargetKey(orderedKeys, key, snapshot.mainSession)
-                    if (target != null) openConversation(target) else openMain()
-                    target ?: latestMain.value
+                    val target = nextArchiveTargetKey(orderedKeys, key, mainKey)
+                    when {
+                        target != null -> {
+                            openConversation(target)
+                            target
+                        }
+                        mainKey != null -> {
+                            openConversation(mainKey)
+                            mainKey
+                        }
+                        else -> {
+                            newConversation()
+                            if (latestMainMessages.value.isNotEmpty()) view.viewingMainQueue.value = true
+                            null
+                        }
+                    }
                 },
                 moveBack = { openConversation(key) },
-                isShowing = { target -> view.newChat.value == null && active == target },
+                isShowing = { target ->
+                    view.newChat.value == null && !view.settingsOpen.value && !view.proactiveOpen.value && active == target
+                },
             ),
         )
     }
@@ -947,7 +996,21 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
     }
     val needsRoom = remember { NeedsRoom() }
     val focusTarget = rememberUpdatedState(composerState.composer)
-    val latestMain = rememberUpdatedState(snapshot.mainSession)
+    // Archive callbacks outlive the composition that started them; read the latest visual projection, words and
+    // main-queue state through stable remembered holders so a late moveAway never captures stale values (#33698 P1-1).
+    // The holders are bundled in one composable so the large screen composable stays under the Compose remember budget.
+    val archiveLatest = rememberAssistantArchiveLatest(
+        mainSession = snapshot.mainSession,
+        previewedSnapshot = conversationPreparation.previewedSnapshot,
+        words = words,
+        conversationTreeEnabled = conversationPreparation.groups.conversationTreeEnabled,
+        mainMessages = mainMessages,
+    )
+    val latestMain = archiveLatest.main
+    val latestPreviewedSnapshot = archiveLatest.previewedSnapshot
+    val latestWords = archiveLatest.words
+    val latestConversationTreeEnabled = archiveLatest.conversationTreeEnabled
+    val latestMainMessages = archiveLatest.mainMessages
     val activeConversationRow = remember(active, snapshot.conversations) {
         active?.let { key -> snapshot.conversations.firstOrNull { it.key == key } }
     }
@@ -991,6 +1054,8 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
         groupController = if (pageManagement != null && !inputs.demo) groupController else null,
         faceState = faceState, navigationActions = navigationActions, mainChatClear = mainChatClear,
         mutations = mutations, needsRoom = needsRoom, focusTarget = focusTarget, latestMain = latestMain,
+        latestPreviewedSnapshot = latestPreviewedSnapshot, latestWords = latestWords,
+        latestConversationTreeEnabled = latestConversationTreeEnabled, latestMainMessages = latestMainMessages,
         onLatestItemChanged = onLatestItemChanged, hubFeatures = hubFeatures,
         swarmTarget = swarmTarget, swarmProbe = swarmProbe, swarmBoardFilter = swarmBoardFilter,
     )

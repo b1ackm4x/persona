@@ -74,6 +74,39 @@ class MergedSidebarContent(
     val onSearchAgentSession: ((Session) -> Unit)? = null,
 )
 
+/** Stable latest-value holders for archive callbacks that outlive the click-time composition (#33698 P1-1). */
+private class SidebarArchiveLatest(
+    val active: State<SessionKey?>,
+    val main: State<SessionKey?>,
+    val previewedSnapshot: State<AssistantSnapshot>,
+    val words: State<ConversationWords>,
+    val conversationTreeEnabled: State<Boolean>,
+    val conversationInFront: State<Boolean>,
+    val onOpen: State<(SessionKey) -> Unit>,
+    val onAction: State<(AssistantSidebarAction) -> Unit>,
+)
+
+@Composable
+private fun rememberSidebarArchiveLatest(
+    active: SessionKey?,
+    mainSession: SessionKey?,
+    previewedSnapshot: AssistantSnapshot,
+    words: ConversationWords,
+    conversationTreeEnabled: Boolean,
+    conversationInFront: Boolean,
+    onOpen: (SessionKey) -> Unit,
+    onAction: (AssistantSidebarAction) -> Unit,
+): SidebarArchiveLatest = SidebarArchiveLatest(
+    active = rememberUpdatedState(active),
+    main = rememberUpdatedState(mainSession),
+    previewedSnapshot = rememberUpdatedState(previewedSnapshot),
+    words = rememberUpdatedState(words),
+    conversationTreeEnabled = rememberUpdatedState(conversationTreeEnabled),
+    conversationInFront = rememberUpdatedState(conversationInFront),
+    onOpen = rememberUpdatedState(onOpen),
+    onAction = rememberUpdatedState(onAction),
+)
+
 /** The real shared history remains available even while a secondary page hides the Assistant root. */
 @Composable
 fun AssistantSidebarContent(
@@ -225,10 +258,27 @@ fun AssistantSidebarContent(
     val previewedSnapshot = groupController.applyPreview(orderedSnapshot)
     val conversationTreeEnabled = sidebarConversationTreeEnabled()
     // The coordinator outlives the composition that started an archive (a late undo-failure callback can land seconds
-    // later); read the current selection/main key through remembered state so those callbacks never capture a stale
-    // `active` parameter (#33698 P1-1).
-    val latestActive = rememberUpdatedState(active)
-    val latestMain = rememberUpdatedState(received.mainSession)
+    // later); read the current selection, projection and navigation callbacks through stable remembered state so those
+    // callbacks never capture a stale parameter (#33698 P1-1). Bundled in one holder to keep the large composable
+    // under the Compose remember budget.
+    val archiveLatest = rememberSidebarArchiveLatest(
+        active = active,
+        mainSession = received.mainSession,
+        previewedSnapshot = previewedSnapshot,
+        words = words,
+        conversationTreeEnabled = conversationTreeEnabled,
+        conversationInFront = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation,
+        onOpen = onOpen,
+        onAction = onAction,
+    )
+    val latestActive = archiveLatest.active
+    val latestMain = archiveLatest.main
+    val latestPreviewedSnapshot = archiveLatest.previewedSnapshot
+    val latestWords = archiveLatest.words
+    val latestConversationTreeEnabled = archiveLatest.conversationTreeEnabled
+    val latestConversationInFront = archiveLatest.conversationInFront
+    val latestOnOpen = archiveLatest.onOpen
+    val latestOnAction = archiveLatest.onAction
     fun performArchive(session: Session) {
         if (management?.takeUnless { demo } == null) return
         if (session.key in history.archiving) return
@@ -239,24 +289,31 @@ fun AssistantSidebarContent(
                 hide = { history.beginArchiving(session.key) },
                 reveal = { history.rollbackArchiving(session.key) },
                 commit = { history.commitArchiving(session.key) },
-                isActive = { latestActive.value == session.key },
+                isActive = { latestConversationInFront.value && latestActive.value == session.key },
                 moveAway = {
+                    val liveSnapshot = latestPreviewedSnapshot.value
+                    val mainKey = latestMain.value
                     val target = nextArchiveTargetKey(
                         archiveVisibleOrderKeys(
-                            snapshot = previewedSnapshot,
-                            words = words,
+                            snapshot = liveSnapshot.copy(
+                                conversations = history.tagged(liveSnapshot.conversations),
+                            ),
+                            words = latestWords.value,
                             archivedKey = session.key,
-                            excludedKeys = archived + history.deleted,
-                            conversationTreeEnabled = conversationTreeEnabled,
+                            excludedKeys = history.archiving + history.deleted,
+                            activeTag = history.activeTag,
+                            conversationTreeEnabled = latestConversationTreeEnabled.value,
                         ),
-                        session.key, received.mainSession,
+                        session.key, mainKey,
                     )
-                    if (target != null) onOpen(target)
-                    else onAction(AssistantSidebarAction.MainConversation)
-                    target ?: latestMain.value
+                    if (target != null) latestOnOpen.value(target)
+                    else latestOnAction.value(AssistantSidebarAction.MainConversation)
+                    target ?: mainKey
                 },
-                moveBack = { onOpen(session.key) },
-                isShowing = { target -> latestActive.value == target },
+                moveBack = { latestOnOpen.value(session.key) },
+                isShowing = { target ->
+                    latestConversationInFront.value && latestActive.value == target
+                },
             ),
         )
     }

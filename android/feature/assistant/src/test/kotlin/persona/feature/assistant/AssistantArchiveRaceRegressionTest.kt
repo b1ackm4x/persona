@@ -310,6 +310,150 @@ class AssistantArchiveRaceRegressionTest {
     }
 
     @Test
+    fun sidebarArchiveWhileSecondaryPageInFrontDoesNotOpenOrSwitchPage() {
+        val choice = AssistantManagerChoice.current.value
+        val snapshot = AssistantSnapshot(
+            mainSession = main.key,
+            conversations = listOf(main, first),
+            manager = choice.manager,
+            managerId = choice.shown,
+        )
+        val opened = mutableListOf<SessionKey>()
+        val actions = mutableListOf<AssistantSidebarAction>()
+        val archivedCalls = mutableListOf<SessionKey>()
+        val management = object : BaseFakeManagement() {
+            override suspend fun archiveConversation(session: SessionKey) {
+                archivedCalls += session
+            }
+        }
+        val repository = object : AssistantRepository {
+            override val assistant = MutableStateFlow(snapshot)
+            override suspend fun refresh() = Unit
+        }
+        val feedback = object : AppFeedback {
+            override fun failure(failure: Throwable, operation: Boolean): Boolean = false
+            override fun notice(message: String): Boolean = true
+            override fun notice(message: String, style: FeedbackStyle): Boolean = true
+            override fun notice(message: String, action: FeedbackAction, style: FeedbackStyle): Boolean = true
+        }
+        val drafts = object : DraftRepository {
+            override fun observe(key: DraftKey): Flow<DraftSnapshot> =
+                flowOf(DraftSnapshot(HubScope("hub", "gen"), key))
+            override suspend fun read(key: DraftKey): DraftSnapshot =
+                DraftSnapshot(HubScope("hub", "gen"), key)
+            override suspend fun save(key: DraftKey, text: String, expectedVersion: Long): DraftSnapshot =
+                DraftSnapshot(HubScope("hub", "gen"), key, text, expectedVersion + 1)
+        }
+        val mainSender = object : MainConversationSender {
+            override val outbox = MutableStateFlow(emptyList<OutboxMessage>())
+            override suspend fun sendToMain(text: String, clientMessageId: String, draft: DraftSnapshot?) = Unit
+        }
+        val bindings = AssistantHostBindings(
+            identity = "test", management = management, drafts = drafts, coroutineScope = uiScope,
+            phoneToolsAvailable = false, machines = emptyList(), conversations = repository, mainSender = mainSender,
+            chatContent = { _, _ -> },
+        )
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                CompositionLocalProvider(
+                    LocalAssistantHost provides bindings,
+                    LocalAppFeedback provides feedback,
+                ) {
+                    Box(Modifier.width(400.dp).height(1200.dp)) {
+                        // The Inbox place is in front, not the conversation page.
+                        AssistantSidebarContent(
+                            snapshot, repository, first.key, uiScope, demo = false,
+                            onOpen = { opened += it }, onAction = { actions += it }, onSettings = {},
+                            onInbox = {}, onKnowledge = {}, onTodos = {}, todoCount = 0, showTodos = false,
+                            inboxCount = 0, settingsCount = 0, settingsDot = false, settingsBadge = null,
+                            pages = emptyList(), onPage = {}, onRetired = {},
+                            shadedPlace = AssistantSidebarShade.Inbox,
+                        )
+                    }
+                }
+            }
+        }
+
+        rule.onAllNodesWithContentDescription("Chat actions")[0].performClick()
+        rule.onNodeWithText("Archive").performClick()
+        rule.waitForIdle()
+
+        // The archive write still happens, but no navigation must move the user off the Inbox page.
+        assertEquals(listOf(first.key), archivedCalls)
+        assertTrue(opened.isEmpty())
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test
+    fun failedUndoSettlesThenReArchiveCommitsTheNewMaskWithoutStaleError() = runTest {
+        // Continuous archive -> undo (unarchive fails against the drifted fence) -> re-archive. The first failure
+        // reconciles to the hub's archived state; the second archive is a fresh generation that owns its own mask.
+        val errors = mutableListOf<Throwable>()
+        val management = object : BaseFakeManagement() {
+            override suspend fun unarchiveConversation(session: SessionKey) {
+                throw IOException("unarchive down")
+            }
+        }
+        val repository = DriftArchiveRepository(
+            initial = AssistantSnapshot(main.key, listOf(main, first)),
+            archivedKey = first.key,
+        )
+        var hideOne = 0
+        var revealOne = 0
+        var commitOne = 0
+        val interactionOne = ConversationArchiveCoordinator.Interaction(
+            hide = { hideOne += 1 },
+            reveal = { revealOne += 1 },
+            commit = { commitOne += 1 },
+            isActive = { false },
+            moveAway = { second.key },
+            moveBack = {},
+        )
+        val coordinator = ConversationArchiveCoordinator(
+            scope = this,
+            repository = repository,
+            management = management,
+            haptics = {},
+            feedback = null,
+            toast = JToastState(),
+            presentError = { errors += it },
+        )
+
+        val handleOne = coordinator.archive(first.key, "Archived", "Undo", interactionOne)
+        runCurrent()
+        advanceUntilIdle()
+        coordinator.undo(handleOne)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, errors.size)
+        // Archive commit plus the failed-undo authoritative convergence commit.
+        assertEquals(2, commitOne)
+        assertEquals(1, revealOne)
+
+        var hideTwo = 0
+        var revealTwo = 0
+        var commitTwo = 0
+        val interactionTwo = ConversationArchiveCoordinator.Interaction(
+            hide = { hideTwo += 1 },
+            reveal = { revealTwo += 1 },
+            commit = { commitTwo += 1 },
+            isActive = { false },
+            moveAway = { null },
+            moveBack = {},
+        )
+        coordinator.archive(first.key, "Archived again", "Undo", interactionTwo)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, hideTwo)
+        assertEquals(1, commitTwo)
+        assertEquals(0, revealTwo)
+        // The re-archive succeeds and must not surface another stale failure.
+        assertEquals(1, errors.size)
+    }
+
+    @Test
     fun sidebarConversationRowSupportsGentleRevealTapCollapseAndFullSwipeArchive() {
         val archived = mutableListOf<Session>()
         val openedChats = mutableListOf<Any>()
