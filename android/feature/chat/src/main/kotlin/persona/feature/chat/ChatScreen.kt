@@ -1162,7 +1162,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         overlay, terminalHelp, taskPageVisible, fullText, linkVisible, pageHeaderFold.chatList, pageHeaderFold.search,
         pageHeaderFold.foldsHeader, pageHeaderFold.headerFold, pageLines.lines, lifecycle, lastUserId,
         !agentChat, held.rows, tailRows + disclosureKeys,
-        keptMessages.asReversed().map { "undelivered-${it.id}" }, earlierEngines?.keys().orEmpty(),
+        keptMessages, earlierEngines?.keys().orEmpty(),
     )
     val replacement = if (snapshot.replaced) sessionList.firstOrNull { candidate ->
         session != null && candidate.key != key && SessionRuntimeState.map(session, listOf(candidate), true).replaced
@@ -2321,6 +2321,7 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
         pageReader.newestVisibleItem, pageReader.readThrough, viewSnapshot,
         deferCount = viewSnapshot.streamingItemIds.isNotEmpty(),
         placed = pageListKeys.placed, pendingDay = pageListKeys.pendingDay,
+        undeliveredPlacement = pageListKeys.undeliveredPlacement,
         heldRows = ctx.held.rows, heldActions = ctx.heldActions.takeUnless { readOnly },
         undeliveredRows = ctx.keptMessages, undeliveredBusy = flags.undeliveredBusy.value,
         onUndeliveredAction = if (readOnly || chrome.actions == null) null else actions.onUndeliveredAction,
