@@ -23,7 +23,9 @@ class ChatUndeliveredPlacementTest {
         at: String,
         state: String = "failed",
         reason: String? = null,
-    ): UndeliveredMessage = UndeliveredMessage(id = id, text = id, at = at, state = state, reason = reason)
+        queued: Boolean = false,
+    ): UndeliveredMessage =
+        UndeliveredMessage(id = id, text = id, at = at, state = state, reason = reason, queued = queued)
 
     // Timestamps are ten minutes apart, well beyond the two-minute clock slack the line time is adjusted by.
     private val oldLine = userLine("L_old", "2026-12-24T10:00:00Z")
@@ -145,7 +147,7 @@ class ChatUndeliveredPlacementTest {
 
         assertEquals(rows.size, placement.size)
         val ids = placement.before.values.flatten().map { it.id } + placement.rest.map { it.id }
-        assertEquals(rows.map { it.id }, ids.sorted())
+        assertEquals(rows.map { it.id }.sorted(), ids.sorted())
         assertEquals(rows.size, ids.toSet().size)
         val keys = ids.map { "undelivered-$it" }
         assertEquals(keys.size, keys.toSet().size)
