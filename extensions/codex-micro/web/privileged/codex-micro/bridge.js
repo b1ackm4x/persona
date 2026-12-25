@@ -1,4 +1,4 @@
-// Persona Bridge v2 adapter for Codex Micro Workbench across Web and Desktop hosts.
+// Persona host adapter for Codex Micro Workbench across Web and Desktop clients.
 
 export function resolveBridgeHost(win = typeof window !== "undefined" ? window : null) {
   if (!win || typeof win !== "object") return null;
@@ -29,27 +29,33 @@ export function normalizeError(err) {
 
 export function queryWorkbenchState(params = {}, win) {
   const host = resolveBridgeHost(win);
-  if (host?.data && typeof host.data.query === "function") {
-    return Promise.resolve(host.data.query("workbench_state", params)).then(unwrapData, (err) => {
-      throw normalizeError(err);
-    });
-  }
-  if (host?.ui && typeof host.ui.query === "function") {
-    return Promise.resolve(host.ui.query("workbench_state", params)).then(unwrapData, (err) => {
-      throw normalizeError(err);
-    });
-  }
-  if (typeof host?.query === "function") {
-    return Promise.resolve(host.query("workbench_state", params)).then(unwrapData, (err) => {
+  const runner =
+    host?.data && typeof host.data.query === "function"
+      ? () => host.data.query("workbench_state", params)
+      : host?.ui && typeof host.ui.query === "function"
+        ? () => host.ui.query("workbench_state", params)
+        : typeof host?.query === "function"
+          ? () => host.query("workbench_state", params)
+          : null;
+  if (runner) {
+    let pending;
+    try {
+      pending = Promise.resolve(runner());
+    } catch (err) {
+      return Promise.reject(normalizeError(err));
+    }
+    return pending.then(unwrapData, (err) => {
       throw normalizeError(err);
     });
   }
   if (host && typeof host === "object" && (host.workbench_state || host.state)) {
     return Promise.resolve(unwrapData(host.workbench_state || host.state));
   }
-  return Promise.reject(Object.assign(new Error("Bridge v2 unavailable"), { code: "unavailable" }));
+  return Promise.reject(Object.assign(new Error("Host unavailable"), { code: "unavailable" }));
 }
 
+// Invokes the host action bridge SYNCHRONOUSLY on the caller stack to preserve
+// clickEventPhase > 0 user-gesture gating across Web, Desktop, and Mobile hosts.
 export function invokeAction(name, params = {}, win) {
   const host = resolveBridgeHost(win);
   const runner =
@@ -63,27 +69,31 @@ export function invokeAction(name, params = {}, win) {
             ? () => host.onAction(name, params)
             : null;
   if (!runner) {
-    return Promise.reject(Object.assign(new Error("Bridge v2 actions unavailable"), { code: "unavailable" }));
+    return Promise.reject(Object.assign(new Error("Host actions unavailable"), { code: "unavailable" }));
   }
-  return Promise.resolve()
-    .then(runner)
-    .then(
-      (res) => {
-        if (!res || typeof res !== "object") {
-          return { toast: "", data: res ?? null };
-        }
-        if ("data" in res || "toast" in res) {
-          return {
-            toast: typeof res.toast === "string" ? res.toast : "",
-            data: "data" in res ? res.data : res,
-          };
-        }
-        return { toast: "", data: res };
-      },
-      (err) => {
-        throw normalizeError(err);
+  let pending;
+  try {
+    pending = Promise.resolve(runner());
+  } catch (err) {
+    return Promise.reject(normalizeError(err));
+  }
+  return pending.then(
+    (res) => {
+      if (!res || typeof res !== "object") {
+        return { toast: "", data: res ?? null };
       }
-    );
+      if ("data" in res || "toast" in res) {
+        return {
+          toast: typeof res.toast === "string" ? res.toast : "",
+          data: "data" in res ? res.data : res,
+        };
+      }
+      return { toast: "", data: res };
+    },
+    (err) => {
+      throw normalizeError(err);
+    }
+  );
 }
 
 export function copyText(text, win, nav = typeof navigator !== "undefined" ? navigator : null) {
@@ -108,7 +118,7 @@ export function copyText(text, win, nav = typeof navigator !== "undefined" ? nav
       return Promise.resolve({ ok: false, error: String(err?.message || err || "") });
     }
   }
-  return Promise.resolve({ ok: false, error: "Clipboard unavailable" });
+  return Promise.resolve({ ok: false, error: "" });
 }
 
 export function applyThemeSnapshot(theme, doc = typeof document !== "undefined" ? document : null) {
@@ -141,7 +151,7 @@ export function subscribeTheme(onChange, win) {
       targetWin && typeof targetWin.matchMedia === "function"
         ? targetWin.matchMedia("(prefers-color-scheme: dark)")
         : null;
-    const initial = { dark: Boolean(mq?.matches), vars: {} };
+    const initial = { dark: mq ? Boolean(mq.matches) : true, vars: {} };
     applyThemeSnapshot(initial);
     if (typeof onChange === "function") onChange(initial);
     if (mq && typeof mq.addEventListener === "function") {
