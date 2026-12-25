@@ -31,6 +31,9 @@ const SchemaVersion = 2
 // SlotCount is the number of RGB conversation slots (AG00..AG05).
 const SlotCount = 6
 
+// MaxBindings caps the number of custom key entries in State.Bindings.
+const MaxBindings = 64
+
 // Presets supported by Keymap v2.
 const (
 	PresetConversations = "conversations"
@@ -160,7 +163,7 @@ var AllowedSettingsTargets = []string{
 	"integrations",
 	"devices",
 	"hub",
-	"about",
+	"labs",
 	"workbench",
 }
 
@@ -183,6 +186,7 @@ var (
 	ErrInvalidSlotMode       = errors.New("keymap: invalid slot mode")
 	ErrInvalidPreset         = errors.New("keymap: invalid preset")
 	ErrInvalidSettingsTarget = errors.New("keymap: invalid nav.settings target")
+	ErrTooManyBindings       = errors.New("keymap: bindings count exceeds maximum of 64")
 	ErrNothingToUndo         = errors.New("keymap: no undo snapshot available")
 	ErrCalibrationInactive   = errors.New("keymap: RGB calibration is not active")
 )
@@ -533,6 +537,7 @@ func PresetBindings(preset string) map[string]KeyBinding {
 type Store struct {
 	mu           sync.RWMutex
 	path         string
+	fresh        bool
 	state        State
 	undoSnapshot *State
 	calibration  CalibrationState
@@ -541,6 +546,7 @@ type Store struct {
 // OpenStore loads data_dir/keymap.json if present, or initializes DefaultState.
 func OpenStore(dataDir string) (*Store, error) {
 	s := &Store{
+		fresh: true,
 		state: DefaultState(),
 	}
 	if strings.TrimSpace(dataDir) != "" {
@@ -549,21 +555,36 @@ func OpenStore(dataDir string) (*Store, error) {
 		}
 		s.path = filepath.Join(dataDir, "keymap.json")
 		raw, err := os.ReadFile(s.path)
-		if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			s.fresh = true
+			if err := s.persistLocked(); err != nil {
+				return nil, err
+			}
+		case err != nil:
+			return nil, fmt.Errorf("keymap: read keymap.json: %w", err)
+		case len(bytes.TrimSpace(raw)) == 0:
+			s.fresh = false
+			if err := s.persistLocked(); err != nil {
+				return nil, err
+			}
+		default:
 			loaded, parseErr := validateAndNormalizeState(raw)
 			if parseErr != nil {
 				return nil, fmt.Errorf("keymap: invalid persisted keymap.json: %w", parseErr)
 			}
 			s.state = loaded
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("keymap: read keymap.json: %w", err)
-		} else {
-			if err := s.persistLocked(); err != nil {
-				return nil, err
-			}
+			s.fresh = false
 		}
 	}
 	return s, nil
+}
+
+// IsFresh reports whether OpenStore created a new keymap.json rather than loading an existing file from disk.
+func (s *Store) IsFresh() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.fresh
 }
 
 // Snapshot returns an immutable copy of current keymap state, undo availability, and calibration status.
@@ -574,15 +595,18 @@ func (s *Store) Snapshot() (State, bool, CalibrationState) {
 }
 
 // EffectiveLightsVerified reports whether RGB status LEDs are verified for the attached device.
-// Official firmwares are verified out-of-the-box; replica firmwares default to false until
-// all 6 calibration steps are confirmed.
-func (s *Store) EffectiveLightsVerified(isReplica bool) bool {
+// When Lights.Verified is false, lights are enabled automatically ONLY when device.status has
+// confirmed an official firmware version on a non-replica unit; unknown/empty firmware (such as
+// a BLE replica named "Codex Micro" before device.status completes) and replica firmwares stay
+// false until all 6 calibration steps are confirmed.
+func (s *Store) EffectiveLightsVerified(isReplica bool, firmwareVersion string) bool {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if !isReplica {
+	verified := s.state.Lights.Verified
+	s.mu.RUnlock()
+	if verified {
 		return true
 	}
-	return s.state.Lights.Verified
+	return !isReplica && protocol.IsOfficialFirmware(firmwareVersion)
 }
 
 // LookupGestureProfile returns the gestures.BindingProfile for a physical key.
@@ -650,6 +674,9 @@ func (s *Store) SaveBinding(key string, binding KeyBinding) (bool, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.state.Bindings[key]; !exists && len(s.state.Bindings) >= MaxBindings {
+		return false, fmt.Errorf("%w (got %d)", ErrTooManyBindings, len(s.state.Bindings)+1)
+	}
 	cur := s.state.Bindings[key]
 	if cur.Equal(norm) {
 		return false, nil
@@ -1075,6 +1102,9 @@ func validateAndNormalizeState(raw []byte) (State, error) {
 		in.Slots[i] = sl
 	}
 
+	if len(in.Bindings) > MaxBindings {
+		return State{}, fmt.Errorf("%w (got %d)", ErrTooManyBindings, len(in.Bindings))
+	}
 	normBindings := make(map[string]KeyBinding, max(len(in.Bindings), len(protocol.AllKnownKeys)))
 	// Seed defaults for standard keys only when bindings map is nil; otherwise preserve explicit unbound keys.
 	if in.Bindings == nil {

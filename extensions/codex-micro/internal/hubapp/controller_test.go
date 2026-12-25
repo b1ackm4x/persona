@@ -204,18 +204,31 @@ func TestControllerEndToEndEventsBroadcastAndLEDProjection(t *testing.T) {
 		t.Fatalf("expected preview.dismiss + navigate on double-press upgrade, got %+v", cmds)
 	}
 
-	// Action keys: ACT07 (nav.persona), ACT08 (conv.new_draft), ACT12 (nav.settings workbench), ENC_CW (nav.next_row).
+	// Action keys: ACT07 (nav.persona), ACT08 (conv.new_draft), ENC_CW (nav.next_row).
 	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventKey, nodehid.KeyEventNotice{K: protocol.KeyACT07, Act: protocol.ActPress})
 	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventKey, nodehid.KeyEventNotice{K: protocol.KeyACT08, Act: protocol.ActPress})
 	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventKey, nodehid.KeyEventNotice{K: protocol.KeyENCCW, Act: protocol.ActPress})
 	cmds = hub.takeBroadcasts()
-	// ACT07 -> shortcut("persona"), ACT08 -> navigate("/persona") + shortcut("focus-input"), ENC_CW -> shortcut("next-row").
-	if len(cmds) != 4 ||
+	// ACT07 -> shortcut("persona"), ACT08 -> immediate navigate("/persona") (with delayed focus-input), ENC_CW -> shortcut("next-row").
+	if len(cmds) != 3 ||
 		cmds[0].Shortcut == nil || cmds[0].Shortcut.ID != "persona" ||
 		cmds[1].Navigate == nil || cmds[1].Navigate.Path != "/persona" ||
-		cmds[2].Shortcut == nil || cmds[2].Shortcut.ID != "focus-input" ||
-		cmds[3].Shortcut == nil || cmds[3].Shortcut.ID != "next-row" {
-		t.Fatalf("unexpected action key broadcasts: %+v", cmds)
+		cmds[2].Shortcut == nil || cmds[2].Shortcut.ID != "next-row" {
+		t.Fatalf("unexpected immediate action key broadcasts: %+v", cmds)
+	}
+
+	// After NewDraftFocusDelay (60ms), shortcut("focus-input") is dispatched asynchronously.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var delayed []ClientSurfaceCommand
+	for time.Now().Before(deadline) {
+		delayed = append(delayed, hub.takeBroadcasts()...)
+		if len(delayed) >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(delayed) != 1 || delayed[0].Shortcut == nil || delayed[0].Shortcut.ID != "focus-input" {
+		t.Fatalf("expected delayed shortcut(\"focus-input\"), got %+v", delayed)
 	}
 
 	// Hub event agent.finished transitions sess-work -> unread [16, 163, 127].
@@ -367,5 +380,282 @@ func TestAll15BundleActionsAndWorkbenchQuery(t *testing.T) {
 	hub.mu.Unlock()
 	if invCount == 0 {
 		t.Fatal("expected hub.Invalidate(\"codex-micro\") called on state mutations")
+	}
+}
+
+func TestSettingsLabsTargetAndBLEUnverifiedFirmwareGate(t *testing.T) {
+	if got := buildSettingsPath("labs"); got != "/settings?tab=labs" {
+		t.Fatalf("buildSettingsPath(labs) = %q, want /settings?tab=labs", got)
+	}
+	if got := buildSettingsPath("workbench"); got != WorkbenchExtensionPath {
+		t.Fatalf("buildSettingsPath(workbench) = %q, want %s", got, WorkbenchExtensionPath)
+	}
+
+	b100 := 100
+	on := true
+	hub := &mockBroadcaster{}
+	ctrl, err := NewController(Options{
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+		DataDir:     t.TempDir(),
+		Locale:      "en",
+		Config: ManifestConfig{
+			Machines:      []string{"mac-studio"},
+			LightsEnabled: &on,
+			Brightness:    &b100,
+		},
+		Hub: hub,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	// Reject legacy "about" target and accept "labs".
+	if _, err := ctrl.DispatchUIAction(context.Background(), &ext.UIRequest{
+		UIParams: wire.UIParams{
+			Contribution: "codex-micro",
+			Action:       ActionSaveBinding,
+			Params:       wire.WebBundleValue(`{"key":"ACT12","binding":{"tap":{"action":"nav.settings","target":"about"}}}`),
+		},
+	}); err == nil {
+		t.Fatal("expected nav.settings target \"about\" to be rejected")
+	}
+	if _, err := ctrl.DispatchUIAction(context.Background(), &ext.UIRequest{
+		UIParams: wire.UIParams{
+			Contribution: "codex-micro",
+			Action:       ActionSaveBinding,
+			Params:       wire.WebBundleValue(`{"key":"ACT12","binding":{"tap":{"action":"nav.settings","target":"labs"}}}`),
+		},
+	}); err != nil {
+		t.Fatalf("expected nav.settings target \"labs\" accepted, got %v", err)
+	}
+
+	ctrl.ApplySessionSnapshot(context.Background(), []HubSession{
+		{MachineID: "mac-studio", SessionID: "sess-1", Title: "Review", Status: "working"},
+	}, nil)
+
+	// 1. BLE device named "Codex Micro" connects BEFORE device.status (empty FirmwareVersion):
+	//    must NOT light uncalibrated LEDs!
+	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventDeviceState, nodehid.DeviceStateSnapshot{
+		Connected:       true,
+		Transport:       "ble",
+		Product:         "Codex Micro",
+		FirmwareVersion: "",
+		IsReplica:       false,
+	})
+	if wb := ctrl.BuildWorkbenchState("en"); wb.Lights.EffectiveVerified {
+		t.Fatal("BLE Codex Micro with empty firmware version must keep EffectiveVerified=false")
+	}
+	leds, ok := hub.lastLEDs()
+	if !ok {
+		t.Fatal("expected initial all-off LED sync on connect")
+	}
+	for i, e := range leds.Entries {
+		if e.C != 0 {
+			t.Fatalf("slot %d lit before firmware verification: %+v", i, leds.Entries)
+		}
+	}
+
+	// 2. If device.status reveals replica firmware 0.1.46-ai-micro-idf-nimble, LEDs remain unverified & off.
+	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventDeviceState, nodehid.DeviceStateSnapshot{
+		Connected:       true,
+		Transport:       "ble",
+		Product:         "Codex Micro",
+		FirmwareVersion: protocol.FirmwareReplica0146,
+		IsReplica:       true,
+	})
+	if wb := ctrl.BuildWorkbenchState("en"); wb.Lights.EffectiveVerified {
+		t.Fatal("BLE replica 0.1.46-ai-micro-idf-nimble must keep EffectiveVerified=false until calibrated")
+	}
+
+	// 3. Once device.status confirms official firmware 0.6.3 on a non-replica unit, LEDs light automatically.
+	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventDeviceState, nodehid.DeviceStateSnapshot{
+		Connected:       true,
+		Transport:       "ble",
+		Product:         "Codex Micro",
+		FirmwareVersion: protocol.FirmwareOfficial063,
+		IsReplica:       false,
+	})
+	if wb := ctrl.BuildWorkbenchState("en"); !wb.Lights.EffectiveVerified {
+		t.Fatal("confirmed official 0.6.3 firmware must set EffectiveVerified=true")
+	}
+	leds, _ = hub.lastLEDs()
+	if leds.Entries[0].C == 0 {
+		t.Fatalf("expected slot 0 lit after confirming official firmware 0.6.3, got %+v", leds.Entries)
+	}
+}
+
+func TestUnreadSessionStateClassificationAndUnreadLatchReset(t *testing.T) {
+	now := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	b100 := 100
+	on := true
+	hub := &mockBroadcaster{}
+	ctrl, err := NewController(Options{
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+		DataDir:     t.TempDir(),
+		Locale:      "en",
+		Config: ManifestConfig{
+			Machines:      []string{"mac-studio"},
+			LightsEnabled: &on,
+			Brightness:    &b100,
+		},
+		Hub: hub,
+		Now: nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	_ = ctrl.Store().ApplyConfigDefaults(true, 100)
+
+	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventDeviceState, nodehid.DeviceStateSnapshot{
+		Connected:       true,
+		Transport:       "usb",
+		Product:         "Codex Micro",
+		FirmwareVersion: protocol.FirmwareOfficial063,
+	})
+
+	// 1. Existing session with State=="unread" (and Unread==false) must classify as StatusUnread.
+	ctrl.ApplySessionSnapshot(context.Background(), []HubSession{
+		{MachineID: "mac-studio", SessionID: "sess-a", Title: "Alpha", State: "unread", Status: "idle"},
+		{MachineID: "mac-studio", SessionID: "sess-b", Title: "Beta", State: "idle", Status: "idle"},
+	}, nil)
+
+	leds, ok := hub.lastLEDs()
+	if !ok || leds.Entries[0].C != protocol.RGBToPacked(rgb.ColorUnread) {
+		t.Fatalf("expected sess-a State=unread -> ColorUnread, got %+v", leds.Entries)
+	}
+
+	// 2. agent.finished latches sess-b to unread immediately.
+	_, _ = ctrl.HandleHubEvent(context.Background(), "agent.finished", json.RawMessage(`{"machine_id":"mac-studio","session_id":"sess-b"}`))
+	leds, _ = hub.lastLEDs()
+	if leds.Entries[1].C != protocol.RGBToPacked(rgb.ColorUnread) {
+		t.Fatalf("expected sess-b latched to ColorUnread, got %+v", leds.Entries)
+	}
+
+	// 3. Subsequent snapshot after user reads both conversations on Web/iOS/Mac (state: "idle")
+	//    must clear unreadLatch and downgrade both slots back to ColorIdle after DowngradeHold!
+	advance(200 * time.Millisecond)
+	ctrl.ApplySessionSnapshot(context.Background(), []HubSession{
+		{MachineID: "mac-studio", SessionID: "sess-a", Title: "Alpha", State: "idle", Status: "idle"},
+		{MachineID: "mac-studio", SessionID: "sess-b", Title: "Beta", State: "idle", Status: "idle"},
+	}, nil)
+	advance(rgb.DowngradeHold + 50*time.Millisecond)
+	ctrl.ApplySessionSnapshot(context.Background(), []HubSession{
+		{MachineID: "mac-studio", SessionID: "sess-a", Title: "Alpha", State: "idle", Status: "idle"},
+		{MachineID: "mac-studio", SessionID: "sess-b", Title: "Beta", State: "idle", Status: "idle"},
+	}, nil)
+
+	leds, _ = hub.lastLEDs()
+	if leds.Entries[0].C != protocol.RGBToPacked(rgb.ColorIdle) || leds.Entries[1].C != protocol.RGBToPacked(rgb.ColorIdle) {
+		t.Fatalf("expected both read sessions cleared to ColorIdle, got %+v", leds.Entries)
+	}
+}
+
+func TestConfigurePreservesSavedLightsConfigAndNewDraftContextCancel(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Persist custom lights_enabled=false, brightness=45 in dir/keymap.json.
+	first, err := NewController(Options{
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+		DataDir:     dir,
+	})
+	if err != nil {
+		t.Fatalf("NewController first: %v", err)
+	}
+	off := false
+	b45 := 45
+	if err := first.Store().SetLightsConfig(&off, &b45, nil); err != nil {
+		t.Fatalf("SetLightsConfig: %v", err)
+	}
+
+	// 2. Simulate Hub restart calling Configure with default manifest config {lights_enabled: true, brightness: 80}.
+	restarted, err := NewController(Options{
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("NewController restarted: %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	initExisting := &ext.Init{
+		InitializeParams: wire.InitializeParams{
+			Protocol:  ext.Protocol,
+			Extension: &wire.ExtensionInfo{ID: "codex-micro", Version: "0.1.0", DataDir: dir},
+			Config:    json.RawMessage(`{"lights_enabled":true,"brightness":80}`),
+		},
+	}
+	if err := restarted.Configure(ctx1, initExisting, nil); err != nil {
+		t.Fatalf("Configure existing dir: %v", err)
+	}
+	cancel1()
+
+	st, _, _ := restarted.Store().Snapshot()
+	if st.Lights.Enabled || st.Lights.Brightness != 45 {
+		t.Fatalf("Configure clobbered saved keymap.json lights: enabled=%v brightness=%d (want false / 45)",
+			st.Lights.Enabled, st.Lights.Brightness)
+	}
+
+	// 3. Verify fresh DataDir WITHOUT prior keymap.json DOES seed defaults from manifest config.
+	freshDir := t.TempDir()
+	freshCtrl, err := NewController(Options{ExtensionID: "codex-micro", Version: "0.1.0"})
+	if err != nil {
+		t.Fatalf("NewController fresh: %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	initFresh := &ext.Init{
+		InitializeParams: wire.InitializeParams{
+			Protocol:  ext.Protocol,
+			Extension: &wire.ExtensionInfo{ID: "codex-micro", Version: "0.1.0", DataDir: freshDir},
+			Config:    json.RawMessage(`{"lights_enabled":false,"brightness":55}`),
+		},
+	}
+	if err := freshCtrl.Configure(ctx2, initFresh, nil); err != nil {
+		t.Fatalf("Configure fresh dir: %v", err)
+	}
+	cancel2()
+
+	freshSt, _, _ := freshCtrl.Store().Snapshot()
+	if freshSt.Lights.Enabled || freshSt.Lights.Brightness != 55 {
+		t.Fatalf("expected fresh store seeded to false/55, got enabled=%v brightness=%d",
+			freshSt.Lights.Enabled, freshSt.Lights.Brightness)
+	}
+
+	// 4. Verify conv.new_draft delayed focus-input respects controller context cancellation.
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	hub := &mockBroadcaster{}
+	cancelCtrl, err := NewController(Options{
+		Context:     ctx3,
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+		DataDir:     t.TempDir(),
+		Config:      ManifestConfig{Machines: []string{"mac-studio"}},
+		Hub:         hub,
+	})
+	if err != nil {
+		t.Fatalf("NewController cancelCtrl: %v", err)
+	}
+	sendNodeEvent(t, cancelCtrl, "mac-studio", nodehid.EventKey, nodehid.KeyEventNotice{K: protocol.KeyACT08, Act: protocol.ActPress})
+	cancel3() // Cancel before 60ms delay expires!
+	time.Sleep(NewDraftFocusDelay + 30*time.Millisecond)
+
+	cmds := hub.takeBroadcasts()
+	if len(cmds) != 1 || cmds[0].Navigate == nil || cmds[0].Navigate.Path != "/persona" {
+		t.Fatalf("expected only immediate navigate(\"/persona\") after ctx cancel, got %+v", cmds)
 	}
 }

@@ -53,7 +53,7 @@ func (c *Controller) handleHTTPStatus(w http.ResponseWriter, _ *http.Request) {
 	dev := c.device
 	slots := c.resolvedSlots
 	kmState, _, cal := c.store.Snapshot()
-	verified := c.store.EffectiveLightsVerified(dev.IsReplica)
+	verified := c.store.EffectiveLightsVerified(dev.IsReplica, dev.FirmwareVersion)
 	c.mu.RUnlock()
 
 	var pubSlots [6]SanitizedSlotStatus

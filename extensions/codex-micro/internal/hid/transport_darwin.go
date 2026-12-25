@@ -19,17 +19,25 @@ import (
 )
 
 const (
-	cfNumberSInt32Type      int64  = 3
-	cfStringEncodingUTF8    uint32 = 0x08000100
-	ioHIDOptionsTypeNone    uint32 = 0
-	ioHIDReportTypeOutput   int32  = 1
-	kIOReturnSuccess        int32  = 0
-	kIOReturnBadArgument    int32  = -536870206 // 0xE00002C2
-	kIOReturnOverrun        int32  = -536870168 // 0xE00002E8
-	darwinInputReportBufLen int64  = 128
+	cfNumberSInt32Type      int64   = 3
+	cfStringEncodingUTF8    uint32  = 0x08000100
+	ioHIDOptionsTypeNone    uint32  = 0
+	ioHIDReportTypeOutput   int32   = 1
+	kIOReturnSuccess        int32   = 0
+	kIOReturnError          int32   = -536870212 // 0xE00002BC
+	kIOReturnBadArgument    int32   = -536870206 // 0xE00002C2
+	kIOReturnNotPermitted   int32   = -536870174 // 0xE00002E2
+	kIOReturnOverrun        int32   = -536870168 // 0xE00002E8
+	darwinInputReportBufLen int64   = 128
+	darwinRunLoopSliceSec   float64 = 0.05
 )
 
+func isBLEReportLenFallbackError(rc int32) bool {
+	return rc == kIOReturnError || rc == kIOReturnBadArgument || rc == kIOReturnOverrun
+}
+
 type darwinLib struct {
+	cfRetain                             func(cf uintptr) uintptr
 	cfRelease                            func(cf uintptr)
 	cfGetTypeID                          func(cf uintptr) uintptr
 	cfStringGetTypeID                    func() uintptr
@@ -38,7 +46,7 @@ type darwinLib struct {
 	cfNumberCreate                       func(alloc uintptr, numType int64, valuePtr *int32) uintptr
 	cfDictionaryCreate                   func(alloc uintptr, keys *uintptr, values *uintptr, count int64, keyCB uintptr, valCB uintptr) uintptr
 	cfRunLoopGetCurrent                  func() uintptr
-	cfRunLoopRun                         func()
+	cfRunLoopRunInMode                   func(mode uintptr, seconds float64, returnAfterSourceHandled uint8) int32
 	cfRunLoopStop                        func(rl uintptr)
 	runLoopDefaultMode                   uintptr
 	dictKeyCallBacks                     uintptr
@@ -69,7 +77,7 @@ var (
 
 	darwinSessMu   sync.RWMutex
 	darwinNextID   atomic.Uintptr
-	darwinSessions  = map[uintptr]*darwinTransport{}
+	darwinSessions = map[uintptr]*darwinTransport{}
 )
 
 func loadDarwinLib() (*darwinLib, error) {
@@ -108,6 +116,7 @@ func loadDarwinLib() (*darwinLib, error) {
 		bind(sysH, "free", &lib.cFree)
 		bind(sysH, "memcpy", &lib.cMemcpyPtr)
 
+		bind(cfH, "CFRetain", &lib.cfRetain)
 		bind(cfH, "CFRelease", &lib.cfRelease)
 		bind(cfH, "CFGetTypeID", &lib.cfGetTypeID)
 		bind(cfH, "CFStringGetTypeID", &lib.cfStringGetTypeID)
@@ -116,7 +125,7 @@ func loadDarwinLib() (*darwinLib, error) {
 		bind(cfH, "CFNumberCreate", &lib.cfNumberCreate)
 		bind(cfH, "CFDictionaryCreate", &lib.cfDictionaryCreate)
 		bind(cfH, "CFRunLoopGetCurrent", &lib.cfRunLoopGetCurrent)
-		bind(cfH, "CFRunLoopRun", &lib.cfRunLoopRun)
+		bind(cfH, "CFRunLoopRunInMode", &lib.cfRunLoopRunInMode)
 		bind(cfH, "CFRunLoopStop", &lib.cfRunLoopStop)
 
 		bind(ioH, "IOHIDManagerCreate", &lib.ioHIDManagerCreate)
@@ -153,6 +162,10 @@ func loadDarwinLib() (*darwinLib, error) {
 		if lib.runLoopDefaultMode == 0 {
 			lib.runLoopDefaultMode = lib.makeCFString("kCFRunLoopDefaultMode")
 		}
+		if lib.runLoopDefaultMode == 0 {
+			darwinLoadErr = errors.New("hid: failed to resolve kCFRunLoopDefaultMode")
+			return
+		}
 
 		// Allocate singleton C callbacks once per process lifetime so reconnect loops
 		// never consume purego's fixed callback table.
@@ -166,17 +179,27 @@ func loadDarwinLib() (*darwinLib, error) {
 }
 
 func (l *darwinLib) makeCFString(s string) uintptr {
+	if l.cfStringCreateWithCString == nil {
+		return 0
+	}
 	buf := make([]byte, len(s)+1)
 	copy(buf, s)
 	return l.cfStringCreateWithCString(0, &buf[0], cfStringEncodingUTF8)
 }
 
 func (l *darwinLib) makeCFInt32(v int32) uintptr {
+	if l.cfNumberCreate == nil {
+		return 0
+	}
 	val := v
 	return l.cfNumberCreate(0, cfNumberSInt32Type, &val)
 }
 
 func (l *darwinLib) readDeviceStringProp(dev uintptr, key string) string {
+	if l.cfStringCreateWithCString == nil || l.ioHIDDeviceGetProperty == nil || l.cfRelease == nil ||
+		l.cfGetTypeID == nil || l.cfStringGetTypeID == nil || l.cfStringGetCString == nil {
+		return ""
+	}
 	k := l.makeCFString(key)
 	if k == 0 {
 		return ""
@@ -237,19 +260,23 @@ func NewNativeTransport() Transport {
 	return &darwinTransport{}
 }
 
+// darwinTransport implements Transport over macOS IOKit (USB and BLE HOGP).
+// Lock acquisition order is strictly writeMu -> mu; never acquire writeMu while holding mu.
 type darwinTransport struct {
-	mu          sync.Mutex
 	writeMu     sync.Mutex
+	mu          sync.Mutex
 	lib         *darwinLib
 	sessID      uintptr
 	runLoop     uintptr
 	device      uintptr
+	useRaw63    bool
 	cReportBuf  *byte
 	info        DeviceInfo
 	events      chan RawEvent
 	matchedCh   chan struct{}
 	loopStopped chan struct{}
 	closed      bool
+	removed     bool
 }
 
 func (t *darwinTransport) Open(ctx context.Context) error {
@@ -259,34 +286,47 @@ func (t *darwinTransport) Open(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	lib, err := loadDarwinLib()
-	if err != nil {
-		return err
+
+	t.mu.Lock()
+	presetLib := t.lib
+	t.mu.Unlock()
+
+	lib := presetLib
+	if lib == nil {
+		var err error
+		lib, err = loadDarwinLib()
+		if err != nil {
+			return err
+		}
 	}
 
 	t.mu.Lock()
-	if t.device != 0 && !t.closed {
+	if t.device != 0 && !t.closed && !t.removed {
 		t.mu.Unlock()
 		return nil
+	}
+	cBuf := lib.cCalloc(1, uintptr(darwinInputReportBufLen))
+	if cBuf == nil {
+		t.mu.Unlock()
+		return errors.New("hid: calloc report buffer failed")
 	}
 	sessID := darwinNextID.Add(1)
 	t.lib = lib
 	t.sessID = sessID
 	t.device = 0
+	t.useRaw63 = false
 	t.runLoop = 0
+	t.cReportBuf = cBuf
 	t.events = make(chan RawEvent, 128)
 	t.matchedCh = make(chan struct{}, 1)
 	t.loopStopped = make(chan struct{})
 	t.closed = false
-	t.cReportBuf = lib.cCalloc(1, uintptr(darwinInputReportBufLen))
-	if t.cReportBuf == nil {
-		t.mu.Unlock()
-		return errors.New("hid: calloc report buffer failed")
-	}
+	t.removed = false
+	t.mu.Unlock()
+
 	darwinSessMu.Lock()
 	darwinSessions[sessID] = t
 	darwinSessMu.Unlock()
-	t.mu.Unlock()
 
 	readyCh := make(chan error, 1)
 	go t.runLoopThread(lib, sessID, readyCh)
@@ -311,6 +351,19 @@ func (t *darwinTransport) Open(ctx context.Context) error {
 	}
 }
 
+func (t *darwinTransport) releaseRetainedDevice(lib *darwinLib) {
+	t.writeMu.Lock()
+	t.mu.Lock()
+	dev := t.device
+	t.device = 0
+	t.useRaw63 = false
+	t.mu.Unlock()
+	if dev != 0 && lib != nil && lib.cfRelease != nil {
+		lib.cfRelease(dev)
+	}
+	t.writeMu.Unlock()
+}
+
 func (t *darwinTransport) runLoopThread(lib *darwinLib, sessID uintptr, readyCh chan<- error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -320,19 +373,26 @@ func (t *darwinTransport) runLoopThread(lib *darwinLib, sessID uintptr, readyCh 
 		delete(darwinSessions, sessID)
 		darwinSessMu.Unlock()
 
+		// Defensive fallback if an early error path exited after retaining a device.
+		t.releaseRetainedDevice(lib)
+
 		t.mu.Lock()
 		if t.cReportBuf != nil {
 			lib.cFree(t.cReportBuf)
 			t.cReportBuf = nil
 		}
-		t.device = 0
 		t.runLoop = 0
 		ev := t.events
+		t.events = nil
 		stopped := t.loopStopped
 		t.mu.Unlock()
 
-		close(ev)
-		close(stopped)
+		if ev != nil {
+			close(ev)
+		}
+		if stopped != nil {
+			close(stopped)
+		}
 	}()
 
 	mgr := lib.ioHIDManagerCreate(0, ioHIDOptionsTypeNone)
@@ -353,17 +413,27 @@ func (t *darwinTransport) runLoopThread(lib *darwinLib, sessID uintptr, readyCh 
 
 	keys := [4]uintptr{kVID, kPID, kPage, kUsage}
 	vals := [4]uintptr{vVID, vPID, vPage, vUsage}
+	releaseMatchingRefs := func() {
+		for _, ref := range keys {
+			if ref != 0 {
+				lib.cfRelease(ref)
+			}
+		}
+		for _, ref := range vals {
+			if ref != 0 {
+				lib.cfRelease(ref)
+			}
+		}
+	}
+	for i := range 4 {
+		if keys[i] == 0 || vals[i] == 0 {
+			releaseMatchingRefs()
+			readyCh <- errors.New("hid: CoreFoundation allocation returned null")
+			return
+		}
+	}
 	dict := lib.cfDictionaryCreate(0, &keys[0], &vals[0], 4, lib.dictKeyCallBacks, lib.dictValueCallBacks)
-	for _, ref := range keys {
-		if ref != 0 {
-			lib.cfRelease(ref)
-		}
-	}
-	for _, ref := range vals {
-		if ref != 0 {
-			lib.cfRelease(ref)
-		}
-	}
+	releaseMatchingRefs()
 	if dict == 0 {
 		readyCh <- errors.New("hid: CFDictionaryCreate returned null")
 		return
@@ -387,30 +457,57 @@ func (t *darwinTransport) runLoopThread(lib *darwinLib, sessID uintptr, readyCh 
 	defer lib.ioHIDManagerUnscheduleFromRunLoop(mgr, rl, lib.runLoopDefaultMode)
 
 	if rc := lib.ioHIDManagerOpen(mgr, ioHIDOptionsTypeNone); rc != kIOReturnSuccess {
+		if rc == kIOReturnNotPermitted {
+			readyCh <- fmt.Errorf("hid: IOHIDManagerOpen not permitted (0x%x)", uint32(rc))
+			return
+		}
 		readyCh <- fmt.Errorf("hid: IOHIDManagerOpen failed (0x%x)", uint32(rc))
 		return
 	}
 	defer lib.ioHIDManagerClose(mgr, ioHIDOptionsTypeNone)
+	// Release our retained IOHIDDeviceRef under writeMu -> mu BEFORE closing/releasing IOHIDManager.
+	defer t.releaseRetainedDevice(lib)
 
 	readyCh <- nil
-	lib.cfRunLoopRun()
+	for {
+		t.mu.Lock()
+		done := t.closed || t.removed
+		t.mu.Unlock()
+		if done {
+			break
+		}
+		lib.cfRunLoopRunInMode(lib.runLoopDefaultMode, darwinRunLoopSliceSec, 0)
+	}
 }
 
 func (t *darwinTransport) onDeviceMatched(dev uintptr) {
+	if dev == 0 {
+		return
+	}
+	t.writeMu.Lock()
 	t.mu.Lock()
-	if t.closed || t.device != 0 || t.cReportBuf == nil {
+	if t.closed || t.removed || t.device != 0 || t.cReportBuf == nil || t.lib == nil {
 		t.mu.Unlock()
+		t.writeMu.Unlock()
 		return
 	}
 	lib := t.lib
-	product := lib.readDeviceStringProp(dev, "Product")
+	retained := lib.cfRetain(dev)
+	if retained == 0 {
+		t.mu.Unlock()
+		t.writeMu.Unlock()
+		return
+	}
+	oldDev := t.device
+	product := lib.readDeviceStringProp(retained, "Product")
 	if product == "" {
 		product = "Codex Micro"
 	}
-	rawTransport := lib.readDeviceStringProp(dev, "Transport")
-	serial := lib.readDeviceStringProp(dev, "SerialNumber")
+	rawTransport := lib.readDeviceStringProp(retained, "Transport")
+	serial := lib.readDeviceStringProp(retained, "SerialNumber")
 
-	t.device = dev
+	t.device = retained
+	t.useRaw63 = false
 	t.info = DeviceInfo{
 		Path:      "iokit:" + NormalizeTransportKind(rawTransport),
 		Product:   product,
@@ -426,7 +523,12 @@ func (t *darwinTransport) onDeviceMatched(dev uintptr) {
 	matchedCh := t.matchedCh
 	t.mu.Unlock()
 
-	lib.ioHIDDeviceRegisterInputReportCB(dev, buf, darwinInputReportBufLen, lib.inputReportCallback, sessID)
+	if oldDev != 0 {
+		lib.cfRelease(oldDev)
+	}
+	lib.ioHIDDeviceRegisterInputReportCB(retained, buf, darwinInputReportBufLen, lib.inputReportCallback, sessID)
+	t.writeMu.Unlock()
+
 	select {
 	case matchedCh <- struct{}{}:
 	default:
@@ -435,11 +537,11 @@ func (t *darwinTransport) onDeviceMatched(dev uintptr) {
 
 func (t *darwinTransport) onDeviceRemoved(dev uintptr) {
 	t.mu.Lock()
-	if t.closed || t.device != dev {
+	if t.closed || t.removed || t.device == 0 || t.device != dev {
 		t.mu.Unlock()
 		return
 	}
-	t.device = 0
+	t.removed = true
 	rl := t.runLoop
 	lib := t.lib
 	t.mu.Unlock()
@@ -452,39 +554,51 @@ func (t *darwinTransport) onDeviceRemoved(dev uintptr) {
 
 func (t *darwinTransport) pushEvent(ev RawEvent) {
 	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
+	defer t.mu.Unlock()
+	if t.closed || t.events == nil {
 		return
 	}
-	ch := t.events
-	t.mu.Unlock()
 	select {
-	case ch <- ev:
+	case t.events <- ev:
 	default:
 	}
 }
 
 func (t *darwinTransport) WriteReport(frame [protocol.ReportBytes]byte) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+
 	t.mu.Lock()
 	dev := t.device
 	lib := t.lib
 	isBLE := t.info.Transport == TransportBLE
-	closed := t.closed
+	useRaw63 := t.useRaw63
+	closed := t.closed || t.removed
 	t.mu.Unlock()
 	if closed || dev == 0 || lib == nil {
 		return ErrTransportClosed
 	}
 
-	var wireBuf [protocol.WireReportBytes]byte
-	wireBuf[0] = protocol.ReportID
-	copy(wireBuf[1:], frame[:])
-
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	rc := lib.ioHIDDeviceSetReport(dev, ioHIDReportTypeOutput, int64(protocol.ReportID), &wireBuf[0], int64(len(wireBuf)))
-	if rc != kIOReturnSuccess && isBLE && (rc == kIOReturnBadArgument || rc == kIOReturnOverrun) {
-		var body [protocol.ReportBytes]byte = frame
+	var rc int32
+	if isBLE && useRaw63 {
+		body := frame
 		rc = lib.ioHIDDeviceSetReport(dev, ioHIDReportTypeOutput, int64(protocol.ReportID), &body[0], int64(len(body)))
+	} else {
+		var wireBuf [protocol.WireReportBytes]byte
+		wireBuf[0] = protocol.ReportID
+		copy(wireBuf[1:], frame[:])
+		rc = lib.ioHIDDeviceSetReport(dev, ioHIDReportTypeOutput, int64(protocol.ReportID), &wireBuf[0], int64(len(wireBuf)))
+		if rc != kIOReturnSuccess && isBLE && isBLEReportLenFallbackError(rc) {
+			body := frame
+			rc = lib.ioHIDDeviceSetReport(dev, ioHIDReportTypeOutput, int64(protocol.ReportID), &body[0], int64(len(body)))
+			if rc == kIOReturnSuccess {
+				t.mu.Lock()
+				if t.device == dev {
+					t.useRaw63 = true
+				}
+				t.mu.Unlock()
+			}
+		}
 	}
 	if rc != kIOReturnSuccess {
 		return fmt.Errorf("hid: IOHIDDeviceSetReport failed (0x%x)", uint32(rc))

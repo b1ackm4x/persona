@@ -16,7 +16,7 @@ Connect the **Codex Micro** desktop macro keypad (USB HID and Bluetooth LE HID) 
 
 ### Host Setup
 
-- **macOS**: Plug-and-play over USB-C or macOS Bluetooth settings. Because the extension binds only the vendor HID collection (`0xFF00 / 0x01`) with `kIOHIDOptionsTypeNone`, it does not seize the keyboard interface or require Input Monitoring permissions.
+- **macOS**: Plug-and-play over USB-C or macOS Bluetooth settings. The extension opens only the vendor HID collection (`0xFF00 / 0x01`) with `kIOHIDOptionsTypeNone` without seizing the keyboard interface; if macOS TCC denies access (`kIOReturnNotPermitted` / `0xE00002E2`), grant **Input Monitoring** permission to `persona-link` (or the host terminal) under **System Settings > Privacy & Security > Input Monitoring**.
 - **Linux**: Grant read/write access to the vendor `hidraw` device node with a udev rule (`/etc/udev/rules.d/70-codex-micro.rules`):
 
   ```udev

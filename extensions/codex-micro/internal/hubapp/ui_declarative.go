@@ -90,7 +90,7 @@ func (c *Controller) RenderDeclarative(_ context.Context, r *ext.UIRequest) (*wi
 	dev := c.device
 	slots := c.resolvedSlots
 	kmState, _, _ := c.store.Snapshot()
-	verified := c.store.EffectiveLightsVerified(dev.IsReplica)
+	verified := c.store.EffectiveLightsVerified(dev.IsReplica, dev.FirmwareVersion)
 	c.mu.RUnlock()
 
 	tr := stringsForLocale(locale)

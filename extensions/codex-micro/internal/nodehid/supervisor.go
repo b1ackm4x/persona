@@ -117,6 +117,8 @@ type Supervisor struct {
 	activeTrans hid.Transport
 	nextReqID   atomic.Int64
 
+	txMu sync.Mutex
+
 	pendingMu sync.Mutex
 	pending   map[int64]pendingCall
 
@@ -294,9 +296,14 @@ func (s *Supervisor) testLED(ctx context.Context, p TestLEDParams) (LEDWriteResu
 		time.AfterFunc(dur, func() {
 			s.ledMu.Lock()
 			restore := s.lastSent
-			if restore != nil && s.desiredLED == nil {
-				cp := *restore
-				s.desiredLED = &cp
+			if s.desiredLED == nil {
+				if restore != nil {
+					cp := *restore
+					s.desiredLED = &cp
+				} else {
+					off := protocol.BuildLightEntries([6][3]uint8{}, nil)
+					s.desiredLED = &off
+				}
 			}
 			hasRestore := s.desiredLED != nil
 			s.ledMu.Unlock()
@@ -309,6 +316,17 @@ func (s *Supervisor) testLED(ctx context.Context, p TestLEDParams) (LEDWriteResu
 		})
 	}
 	return res, nil
+}
+
+func (s *Supervisor) writeFrames(tr hid.Transport, frames [][protocol.ReportBytes]byte) error {
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	for _, f := range frames {
+		if err := tr.WriteReport(f); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeLightsSync sends v.oai.thstatus and waits for the relaxed ACK.
@@ -336,16 +354,14 @@ func (s *Supervisor) writeLightsSync(ctx context.Context, entries [6]protocol.Li
 	respCh := s.registerPending(reqID, protocol.MethodSetLights)
 	defer s.unregisterPending(reqID)
 
-	for _, f := range frames {
-		if writeErr := tr.WriteReport(f); writeErr != nil {
-			s.recordLEDError(writeErr.Error())
-			// Underlying OS write failure indicates actual device removal/disconnect.
-			_ = tr.Close()
-			return LEDWriteResult{
-				OK:        false,
-				ErrorCode: "transport_write_failed",
-				Message:   writeErr.Error(),
-			}
+	if writeErr := s.writeFrames(tr, frames); writeErr != nil {
+		s.recordLEDError(writeErr.Error())
+		// Underlying OS write failure indicates actual device removal/disconnect.
+		_ = tr.Close()
+		return LEDWriteResult{
+			OK:        false,
+			ErrorCode: "transport_write_failed",
+			Message:   writeErr.Error(),
 		}
 	}
 
@@ -483,10 +499,8 @@ func (s *Supervisor) queryDeviceStatus(ctx context.Context, tr hid.Transport) {
 	respCh := s.registerPending(reqID, protocol.MethodDeviceStatus)
 	defer s.unregisterPending(reqID)
 
-	for _, f := range frames {
-		if err := tr.WriteReport(f); err != nil {
-			return
-		}
+	if err := s.writeFrames(tr, frames); err != nil {
+		return
 	}
 
 	qctx, cancel := context.WithTimeout(ctx, s.cfg.RPCTimeout)
@@ -660,8 +674,12 @@ func sanitizeErr(err error) string {
 	if err == nil {
 		return ""
 	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "0xe00002e2") || strings.Contains(lower, "-536870174") || strings.Contains(lower, "not permitted") {
+		return "macOS Input Monitoring permission required (grant permission in System Settings > Privacy & Security > Input Monitoring)"
+	}
 	if errors.Is(err, hid.ErrDeviceNotFound) {
-		if strings.Contains(err.Error(), "permission denied") {
+		if strings.Contains(lower, "permission denied") {
 			return "codex micro hidraw permission denied"
 		}
 		return "codex micro device not attached"

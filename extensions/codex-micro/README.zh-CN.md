@@ -16,7 +16,7 @@
 
 ### 主机配置
 
-- **macOS**：通过 USB-C 插入或在系统蓝牙中配对后即插即用。驱动仅打开 `0xFF00 / 0x01` 厂商自定义通道（`kIOHIDOptionsTypeNone`），不独占标准键盘接口，也无需授予“输入监控”隐私权限。
+- **macOS**：通过 USB-C 插入或在系统蓝牙中配对后即插即用。驱动仅以非独占方式打开 `0xFF00 / 0x01` 厂商自定义通道（`kIOHIDOptionsTypeNone`），不抢占标准键盘接口；若受管环境中的 macOS TCC 返回权限拒绝（`kIOReturnNotPermitted` / `0xE00002E2`），请在 **系统设置 > 隐私与安全性 > 输入监控** 中为 `persona-link`（或运行宿主的终端应用）开启“输入监控”权限。
 - **Linux**：为当前登录用户开放 `hidraw` 设备读写权限（新建 `/etc/udev/rules.d/70-codex-micro.rules`）：
 
   ```udev

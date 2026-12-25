@@ -1,7 +1,9 @@
 package keymap
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/protocol"
@@ -14,8 +16,11 @@ func TestAllowlistsAndForbiddenActionBan(t *testing.T) {
 	if len(AllowedSettingsTargets) != 20 {
 		t.Fatalf("expected 20 settings targets (19 Settings v2 + workbench), got %d", len(AllowedSettingsTargets))
 	}
-	if !IsAllowedSettingsTarget("workbench") || !IsAllowedSettingsTarget("interface-layout") || !IsAllowedSettingsTarget("background-ai") {
-		t.Fatal("expected workbench, interface-layout, and background-ai in AllowedSettingsTargets")
+	if !IsAllowedSettingsTarget("workbench") || !IsAllowedSettingsTarget("labs") || !IsAllowedSettingsTarget("interface-layout") || !IsAllowedSettingsTarget("background-ai") {
+		t.Fatal("expected workbench, labs, interface-layout, and background-ai in AllowedSettingsTargets")
+	}
+	if IsAllowedSettingsTarget("about") {
+		t.Fatal("legacy target \"about\" must not be in AllowedSettingsTargets")
 	}
 
 	bannedSamples := map[string]string{
@@ -36,6 +41,9 @@ func TestAllowlistsAndForbiddenActionBan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
 	}
+	if !store.IsFresh() {
+		t.Fatal("expected IsFresh()=true when keymap.json did not previously exist")
+	}
 
 	for actionID, wantCat := range bannedSamples {
 		_, saveErr := store.SaveBinding(protocol.KeyACT07, KeyBinding{
@@ -47,7 +55,17 @@ func TestAllowlistsAndForbiddenActionBan(t *testing.T) {
 		}
 	}
 
-	// Invalid settings target rejected.
+	// Valid "labs" target accepted; legacy "about" and unknown targets rejected.
+	if _, err := store.SaveBinding(protocol.KeyACT12, KeyBinding{
+		Tap: ActionSpec{Action: ActionNavSettings, Target: "labs"},
+	}); err != nil {
+		t.Fatalf("expected nav.settings target \"labs\" accepted, got %v", err)
+	}
+	if _, err := store.SaveBinding(protocol.KeyACT12, KeyBinding{
+		Tap: ActionSpec{Action: ActionNavSettings, Target: "about"},
+	}); !errors.Is(err, ErrInvalidSettingsTarget) {
+		t.Fatalf("expected ErrInvalidSettingsTarget for \"about\", got %v", err)
+	}
 	if _, err := store.SaveBinding(protocol.KeyACT12, KeyBinding{
 		Tap: ActionSpec{Action: ActionNavSettings, Target: "nonexistent-tab"},
 	}); !errors.Is(err, ErrInvalidSettingsTarget) {
@@ -60,6 +78,9 @@ func TestPersistenceUndoNoOpGuardAndImportExport(t *testing.T) {
 	store, err := OpenStore(dir)
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
+	}
+	if !store.IsFresh() {
+		t.Fatal("expected IsFresh()=true when keymap.json did not previously exist")
 	}
 
 	// 1. Mutate ACT07 so an undo snapshot exists.
@@ -99,6 +120,9 @@ func TestPersistenceUndoNoOpGuardAndImportExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}
+	if reopened.IsFresh() {
+		t.Fatal("expected IsFresh()=false when reopening existing keymap.json")
+	}
 	st, _, _ := reopened.Snapshot()
 	if mode := st.Bindings[protocol.KeyAG00].InferSlotMode(0); mode != SlotModeDirectOpen {
 		t.Fatalf("expected persisted direct_open mode, got %s", mode)
@@ -127,12 +151,15 @@ func TestSixKeyRGBCalibrationStateMachine(t *testing.T) {
 		t.Fatalf("OpenStore: %v", err)
 	}
 
-	// Replica defaults to unverified; official defaults to verified.
-	if store.EffectiveLightsVerified(true) {
+	// Replica and unknown/empty BLE firmware default to unverified; confirmed official firmware is verified.
+	if store.EffectiveLightsVerified(true, protocol.FirmwareReplica0146) {
 		t.Fatal("replica must default to EffectiveLightsVerified=false before calibration")
 	}
-	if !store.EffectiveLightsVerified(false) {
-		t.Fatal("official firmware must report EffectiveLightsVerified=true")
+	if store.EffectiveLightsVerified(false, "") {
+		t.Fatal("BLE device with empty firmware version must report EffectiveLightsVerified=false before device.status")
+	}
+	if !store.EffectiveLightsVerified(false, protocol.FirmwareOfficial063) {
+		t.Fatal("confirmed official 0.6.3 firmware must report EffectiveLightsVerified=true")
 	}
 
 	cal := store.StartCalibration()
@@ -173,12 +200,51 @@ func TestSixKeyRGBCalibrationStateMachine(t *testing.T) {
 	if cal.Active || cal.CompletedSteps != 6 {
 		t.Fatalf("expected calibration completed after 6 steps, got %+v", cal)
 	}
-	if !store.EffectiveLightsVerified(true) {
+	if !store.EffectiveLightsVerified(true, protocol.FirmwareReplica0146) {
 		t.Fatal("replica must report EffectiveLightsVerified=true after all 6 steps confirmed")
+	}
+	if !store.EffectiveLightsVerified(false, "") {
+		t.Fatal("calibrated unit must report EffectiveLightsVerified=true even before device.status completes")
 	}
 	st, _, _ := store.Snapshot()
 	wantMap := [6]int{5, 4, 3, 2, 1, 0}
 	if st.Lights.LEDMap != wantMap {
 		t.Fatalf("LEDMap = %v, want %v", st.Lights.LEDMap, wantMap)
+	}
+}
+
+func TestBindingsCountCapOnImportAndSave(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	makePayload := func(n int) []byte {
+		st := DefaultState()
+		st.Bindings = make(map[string]KeyBinding, n)
+		for i := range n {
+			key := fmt.Sprintf("KEY_%02d", i)
+			st.Bindings[key] = KeyBinding{Tap: ActionSpec{Action: ActionNavPersona}}
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		return raw
+	}
+
+	// Exactly 64 bindings succeeds.
+	if _, err := store.ImportJSON(makePayload(MaxBindings)); err != nil {
+		t.Fatalf("expected %d bindings accepted, got %v", MaxBindings, err)
+	}
+
+	// Adding a 65th distinct key via SaveBinding is rejected.
+	if _, err := store.SaveBinding("KEY_EXTRA_65", KeyBinding{Tap: ActionSpec{Action: ActionNavJump}}); !errors.Is(err, ErrTooManyBindings) {
+		t.Fatalf("expected ErrTooManyBindings on 65th SaveBinding, got %v", err)
+	}
+
+	// Importing 65 bindings is rejected.
+	if _, err := store.ImportJSON(makePayload(MaxBindings + 1)); !errors.Is(err, ErrTooManyBindings) {
+		t.Fatalf("expected ErrTooManyBindings on 65-entry ImportJSON, got %v", err)
 	}
 }

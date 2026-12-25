@@ -40,28 +40,38 @@ func TestDowngradeHoldKeyFlashAndCalibrationOverride(t *testing.T) {
 		t.Fatalf("unexpected initial colors: %+v", out.Colors)
 	}
 
-	// 2. Transient drop working -> idle on slot 0 must hold working color for 800ms.
+	// 2. Transient drop working -> idle on slot 0 must hold working color for 800ms from dropAt.
+	dropAt := now.Add(400 * time.Millisecond)
 	outHold := eng.Evaluate(EvalInput{
 		Slots:      [6]SlotStatus{StatusIdle, StatusNeedsYou, StatusBlocked, StatusUnread, StatusIdle, StatusUnbound},
 		Enabled:    true,
 		Brightness: 100,
-	}, now.Add(400*time.Millisecond))
+	}, dropAt)
 	if outHold.Colors[0] != ColorWorking || outHold.NextWake <= 0 {
-		t.Fatalf("expected working color held at +400ms, got %+v (wake=%v)", outHold.Colors[0], outHold.NextWake)
+		t.Fatalf("expected working color held at dropAt (+400ms), got %+v (wake=%v)", outHold.Colors[0], outHold.NextWake)
 	}
 
-	// At +800ms, downgrade completes to idle.
+	outStillHeld := eng.Evaluate(EvalInput{
+		Slots:      [6]SlotStatus{StatusIdle, StatusNeedsYou, StatusBlocked, StatusUnread, StatusIdle, StatusUnbound},
+		Enabled:    true,
+		Brightness: 100,
+	}, dropAt.Add(DowngradeHold-time.Millisecond))
+	if outStillHeld.Colors[0] != ColorWorking || outStillHeld.NextWake <= 0 {
+		t.Fatalf("expected working color still held 1ms before DowngradeHold, got %+v (wake=%v)", outStillHeld.Colors[0], outStillHeld.NextWake)
+	}
+
+	// At dropAt + 800ms, downgrade completes to idle.
 	outDropped := eng.Evaluate(EvalInput{
 		Slots:      [6]SlotStatus{StatusIdle, StatusNeedsYou, StatusBlocked, StatusUnread, StatusIdle, StatusUnbound},
 		Enabled:    true,
 		Brightness: 100,
-	}, now.Add(DowngradeHold))
+	}, dropAt.Add(DowngradeHold))
 	if outDropped.Colors[0] != ColorIdle {
-		t.Fatalf("expected downgrade to idle at +800ms, got %+v", outDropped.Colors[0])
+		t.Fatalf("expected downgrade to idle at dropAt+800ms, got %+v", outDropped.Colors[0])
 	}
 
 	// 3. Key press flash overrides slot 0 with [235, 242, 255] for 220ms.
-	flashStart := now.Add(time.Second)
+	flashStart := dropAt.Add(DowngradeHold + 200*time.Millisecond)
 	eng.TriggerFlash(0, flashStart)
 	outFlash := eng.Evaluate(EvalInput{
 		Slots:      [6]SlotStatus{StatusIdle},

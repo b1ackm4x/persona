@@ -16,7 +16,9 @@ func NewNativeTransport() Transport {
 type unsupportedTransport struct{}
 
 func (u *unsupportedTransport) Open(context.Context) error { return ErrUnsupportedPlatform }
-func (u *unsupportedTransport) Close() error { return nil }
-func (u *unsupportedTransport) WriteReport([protocol.ReportBytes]byte) error { return ErrUnsupportedPlatform }
+func (u *unsupportedTransport) Close() error               { return nil }
+func (u *unsupportedTransport) WriteReport([protocol.ReportBytes]byte) error {
+	return ErrUnsupportedPlatform
+}
 func (u *unsupportedTransport) Events() <-chan RawEvent { return nil }
-func (u *unsupportedTransport) Info() DeviceInfo { return DeviceInfo{Transport: TransportUnknown} }
+func (u *unsupportedTransport) Info() DeviceInfo        { return DeviceInfo{Transport: TransportUnknown} }

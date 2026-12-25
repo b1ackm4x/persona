@@ -171,7 +171,7 @@ func (c *Controller) BuildWorkbenchState(reqLocale string) WorkbenchState {
 	dev := c.device
 	slots := c.resolvedSlots
 	kmState, canUndo, cal := c.store.Snapshot()
-	effVerified := c.store.EffectiveLightsVerified(dev.IsReplica)
+	effVerified := c.store.EffectiveLightsVerified(dev.IsReplica, dev.FirmwareVersion)
 
 	options := make([]WorkbenchSessionOption, 0, len(c.sessions))
 	for _, s := range c.sessions {

@@ -24,6 +24,10 @@ import (
 // DefaultFallbackPollInterval is the slow safety-net poll interval for /api/v1/sessions.
 const DefaultFallbackPollInterval = 45 * time.Second
 
+// NewDraftFocusDelay is the brief pause between navigate("/persona") and shortcut("focus-input")
+// so the destination view mounts its composer before focus is requested.
+const NewDraftFocusDelay = 60 * time.Millisecond
+
 // ManifestConfig represents the manifest's `configuration` object.
 type ManifestConfig struct {
 	Machines      []string `json:"machines"`
@@ -101,6 +105,7 @@ type sessionKey struct {
 
 // Options configures a Controller instance.
 type Options struct {
+	Context       context.Context
 	ExtensionID   string
 	Version       string
 	DataDir       string
@@ -124,6 +129,7 @@ type Controller struct {
 	opSeq        atomic.Uint64
 
 	mu              sync.RWMutex
+	runCtx          context.Context
 	cfg             ManifestConfig
 	locale          string
 	targetManager   string
@@ -160,12 +166,17 @@ func NewController(opts Options) (*Controller, error) {
 	if err != nil {
 		return nil, err
 	}
+	runCtx := opts.Context
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
 	c := &Controller{
 		extID:         cmp.Or(opts.ExtensionID, "codex-micro"),
 		version:       cmp.Or(opts.Version, "0.1.0"),
 		pollInterval:  pollInt,
 		now:           nowFn,
 		bootEpoch:     nowFn().UnixMilli(),
+		runCtx:        runCtx,
 		cfg:           opts.Config,
 		locale:        cmp.Or(opts.Locale, "zh-Hans"),
 		targetManager: strings.TrimSpace(opts.TargetManager),
@@ -202,18 +213,23 @@ func (c *Controller) Configure(ctx context.Context, in *ext.Init, hub *ext.Hub) 
 	if err != nil {
 		return err
 	}
-	// If no persisted keymap existed previously, seed lights config from manifest configuration.
-	if cfg.LightsEnabled != nil || cfg.Brightness != nil {
+	// Seed lights config from manifest configuration only when keymap.json did not previously exist on disk.
+	if store.IsFresh() && (cfg.LightsEnabled != nil || cfg.Brightness != nil) {
 		_ = store.ApplyConfigDefaults(cfg.lightsEnabled(), cfg.brightness())
 	}
 
 	fetcher := NewHubAPIFetcher(in.Hub.URL, in.Hub.Token, nil)
 
 	c.mu.Lock()
+	if ctx != nil {
+		c.runCtx = ctx
+	}
 	c.cfg = cfg
 	c.locale = cmp.Or(in.Hub.Locale, "zh-Hans")
 	c.targetManager = extractHubManager(in)
-	c.hub = extHubAdapter{hub: hub}
+	if hub != nil || c.hub == nil {
+		c.hub = extHubAdapter{hub: hub}
+	}
 	if fetcher != nil {
 		c.fetcher = fetcher
 	}
@@ -244,6 +260,13 @@ func extractHubManager(in *ext.Init) string {
 
 // StartBackground runs the initial node/session probe and periodic fallback poll until ctx ends.
 func (c *Controller) StartBackground(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.Lock()
+	c.runCtx = ctx
+	c.mu.Unlock()
+
 	go func() {
 		// Brief yield after initialize completes before making outbound RPC calls.
 		select {
@@ -486,12 +509,27 @@ func (c *Controller) ApplySessionSnapshot(ctx context.Context, sessions []HubSes
 	c.sessions = filtered
 	c.sessionsByKey = byKey
 	c.needsYouByKey = needsYou
+	for sk := range c.unreadLatch {
+		s, ok := byKey[sk]
+		if !ok || s.Archived || !sessionSnapshotIsUnread(s) {
+			delete(c.unreadLatch, sk)
+		}
+	}
 	push := c.recomputeSlotsAndLEDsLocked(c.now())
 	c.mu.Unlock()
 
 	if push != nil {
 		c.pushLEDsToNode(ctx, *push, false)
 	}
+}
+
+func sessionSnapshotIsUnread(s HubSession) bool {
+	if s.Unread || s.HasUnread {
+		return true
+	}
+	lowerState := strings.ToLower(strings.TrimSpace(s.State))
+	lowerStatus := strings.ToLower(strings.TrimSpace(s.Status))
+	return lowerState == "unread" || lowerStatus == "unread"
 }
 
 func (c *Controller) classifySessionLocked(sk sessionKey) (rgb.SlotStatus, string, bool) {
@@ -520,7 +558,7 @@ func (c *Controller) classifySessionLocked(sk sessionKey) (rgb.SlotStatus, strin
 		lowerState == "working" || lowerState == "running" || lowerState == "thinking" || lowerState == "streaming" {
 		return rgb.StatusWorking, "Agent is working", true
 	}
-	if s.Unread || s.HasUnread || c.unreadLatch[sk] {
+	if sessionSnapshotIsUnread(s) || c.unreadLatch[sk] {
 		return rgb.StatusUnread, "Unread update ready", true
 	}
 	if lowerStatus == "offline" || lowerState == "offline" {
@@ -577,7 +615,7 @@ func (c *Controller) recomputeSlotsAndLEDsLocked(now time.Time) *[6]protocol.Lig
 		var (
 			mid, sid, title, subtitle string
 			pinned, autoFilled        bool
-			status                     = rgb.StatusUnbound
+			status                    = rgb.StatusUnbound
 		)
 
 		if assign.IsBound() {
@@ -625,7 +663,7 @@ func (c *Controller) recomputeSlotsAndLEDsLocked(now time.Time) *[6]protocol.Lig
 		}
 	}
 
-	lightsAllowed := kmState.Lights.Enabled && c.store.EffectiveLightsVerified(c.device.IsReplica)
+	lightsAllowed := kmState.Lights.Enabled && c.store.EffectiveLightsVerified(c.device.IsReplica, c.device.FirmwareVersion)
 	eval := c.rgbEngine.Evaluate(rgb.EvalInput{
 		Slots:             slotStatuses,
 		Enabled:           lightsAllowed,
@@ -717,13 +755,19 @@ func (c *Controller) onGestureRecognized(g gestures.EmittedGesture) {
 
 	now := c.now()
 	var (
-		cmds []ClientSurfaceCommand
-		push *[6]protocol.LightEntry
-		hub  Broadcaster
+		cmds        []ClientSurfaceCommand
+		delayedCmds []ClientSurfaceCommand
+		push        *[6]protocol.LightEntry
+		hub         Broadcaster
+		runCtx      context.Context
 	)
 
 	c.mu.Lock()
 	hub = c.hub
+	runCtx = c.runCtx
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
 	mgr := c.targetManager
 
 	// Trigger 220ms white flash when pressing one of the 6 physical conversation keys.
@@ -834,22 +878,20 @@ func (c *Controller) onGestureRecognized(g gestures.EmittedGesture) {
 
 	case keymap.ActionConvNewDraft:
 		dismissPreviewIfActive()
-		cmds = append(cmds,
-			ClientSurfaceCommand{
-				Version:       ClientSurfaceProtocolVersion,
-				OpID:          c.nextOpID(),
-				Kind:          "navigate",
-				TargetManager: mgr,
-				Navigate:      &ClientSurfaceNavigate{Path: "/persona"},
-			},
-			ClientSurfaceCommand{
-				Version:       ClientSurfaceProtocolVersion,
-				OpID:          c.nextOpID(),
-				Kind:          "shortcut",
-				TargetManager: mgr,
-				Shortcut:      &ClientSurfaceShortcut{ID: "focus-input"},
-			},
-		)
+		cmds = append(cmds, ClientSurfaceCommand{
+			Version:       ClientSurfaceProtocolVersion,
+			OpID:          c.nextOpID(),
+			Kind:          "navigate",
+			TargetManager: mgr,
+			Navigate:      &ClientSurfaceNavigate{Path: "/persona"},
+		})
+		delayedCmds = append(delayedCmds, ClientSurfaceCommand{
+			Version:       ClientSurfaceProtocolVersion,
+			OpID:          c.nextOpID(),
+			Kind:          "shortcut",
+			TargetManager: mgr,
+			Shortcut:      &ClientSurfaceShortcut{ID: "focus-input"},
+		})
 
 	case keymap.ActionNavSettings:
 		dismissPreviewIfActive()
@@ -878,11 +920,28 @@ func (c *Controller) onGestureRecognized(g gestures.EmittedGesture) {
 
 	if hub != nil {
 		for _, cmd := range cmds {
-			_ = hub.APIBroadcast(context.Background(), ClientSurfaceCommandEvent, cmd)
+			_ = hub.APIBroadcast(runCtx, ClientSurfaceCommandEvent, cmd)
+		}
+		if len(delayedCmds) > 0 && runCtx.Err() == nil {
+			go func(ctx context.Context, h Broadcaster, pending []ClientSurfaceCommand) {
+				timer := time.NewTimer(NewDraftFocusDelay)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+					for _, dc := range pending {
+						if ctx.Err() != nil {
+							return
+						}
+						_ = h.APIBroadcast(ctx, ClientSurfaceCommandEvent, dc)
+					}
+				}
+			}(runCtx, hub, delayedCmds)
 		}
 	}
 	if push != nil {
-		go c.pushLEDsToNode(context.Background(), *push, false)
+		go c.pushLEDsToNode(runCtx, *push, false)
 	}
 }
 

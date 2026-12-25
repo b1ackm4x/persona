@@ -60,18 +60,18 @@ type ClientSurfaceCommand struct {
 
 // ActionShortcutID maps each shortcut-backed keymap action to the exact PR #1 ALLOWED_SHORTCUT_IDS entry.
 var actionToShortcutID = map[string]string{
-	keymap.ActionNavPersona:          "persona",
-	keymap.ActionNavJump:             "jump",
-	keymap.ActionNavCommands:         "commands",
-	keymap.ActionNavPrevTab:          "prev-tab",
-	keymap.ActionNavNextTab:          "next-tab",
-	keymap.ActionNavPrevRow:          "prev-row",
-	keymap.ActionNavNextRow:          "next-row",
-	keymap.ActionPageFocusInput:      "focus-input",
-	keymap.ActionPageFocusCard:       "focus-card",
-	keymap.ActionPageRightPanel:      "right-panel",
-	keymap.ActionPageLeftSidebar:     "left-sidebar",
-	keymap.ActionPageTerminalChat:    "terminal-chat",
+	keymap.ActionNavPersona:       "persona",
+	keymap.ActionNavJump:          "jump",
+	keymap.ActionNavCommands:      "commands",
+	keymap.ActionNavPrevTab:       "prev-tab",
+	keymap.ActionNavNextTab:       "next-tab",
+	keymap.ActionNavPrevRow:       "prev-row",
+	keymap.ActionNavNextRow:       "next-row",
+	keymap.ActionPageFocusInput:   "focus-input",
+	keymap.ActionPageFocusCard:    "focus-card",
+	keymap.ActionPageRightPanel:   "right-panel",
+	keymap.ActionPageLeftSidebar:  "left-sidebar",
+	keymap.ActionPageTerminalChat: "terminal-chat",
 }
 
 // ResolvedSlot is the live view of one of the 6 physical conversation keys.
