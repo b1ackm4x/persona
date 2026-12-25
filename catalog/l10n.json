@@ -2984,5 +2984,29 @@
         "スキル"
       ]
     }
+  },
+  "codex-micro": {
+    "en": {
+      "name": "Codex Micro Keypad",
+      "description": "Connect the Codex Micro desktop macro keypad over USB or Bluetooth LE: 6 conversation keys with live 5-tier RGB status lights, zero-latency single-press preview and double-press open, rotary navigation, and replica LED calibration.",
+      "tags": [
+        "Keypad",
+        "Hardware",
+        "Shortcuts",
+        "RGB",
+        "Bluetooth"
+      ]
+    },
+    "ja": {
+      "name": "Codex Micro キーパッド",
+      "description": "Codex Micro デスクトップマクロキーパッドを USB または Bluetooth LE で接続します。6 つの会話キーに 5 段階の RGB ステータスライトをリアルタイム表示し、単押しで遅延なしのプレビュー、2 回押しで会話を開き、ロータリー操作やレプリカ向け LED キャリブレーションにも対応します。",
+      "tags": [
+        "キーパッド",
+        "ハードウェア",
+        "ショートカット",
+        "RGB",
+        "Bluetooth"
+      ]
+    }
   }
 }

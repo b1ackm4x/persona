@@ -1,0 +1,177 @@
+{
+  "manifest_version": 1,
+  "id": "codex-micro",
+  "name": "Codex Micro 小键盘",
+  "version": "0.1.0",
+  "icon": "assets/icon.svg",
+  "description": "将 Codex Micro 桌面宏小键盘（USB / 蓝牙 LE）接入 Persona：6 颗对话键实时同步 5 级 RGB 状态灯，单击零延迟浮层预览、双击直达对话，旋钮与动作键支持 18 项只读安全导航与复刻版灯光校准。",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona/tree/main/extensions/codex-micro",
+  "tags": [
+    "小键盘",
+    "硬件",
+    "快捷键",
+    "RGB",
+    "蓝牙"
+  ],
+  "engines": {
+    "persona": ">=202612141557",
+    "extension_protocol": 1
+  },
+  "activation_events": [
+    "on_startup"
+  ],
+  "runtime": {
+    "mode": "process",
+    "rpc": "stdio",
+    "http": true,
+    "command": {
+      "linux-amd64": "bin/codex-micro-linux-amd64",
+      "linux-arm64": "bin/codex-micro-linux-arm64",
+      "darwin-amd64": "bin/codex-micro-darwin-amd64",
+      "darwin-arm64": "bin/codex-micro-darwin-arm64"
+    }
+  },
+  "node": {
+    "command": {
+      "linux-amd64": "bin/codex-micro-linux-amd64",
+      "linux-arm64": "bin/codex-micro-linux-arm64",
+      "darwin-amd64": "bin/codex-micro-darwin-amd64",
+      "darwin-arm64": "bin/codex-micro-darwin-arm64"
+    },
+    "args": [
+      "node"
+    ],
+    "machines": "machines",
+    "keep_running": "lease",
+    "permissions": {
+      "files": true,
+      "macos_privacy": true
+    }
+  },
+  "permissions": {
+    "network": [],
+    "hub": [
+      "agents.read",
+      "machines.read"
+    ]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "machines": {
+        "type": "array",
+        "title": "小键盘所在电脑",
+        "description": "选择通过 USB 或蓝牙连接了 Codex Micro 小键盘的一台 Mac 或 Linux 节点。",
+        "items": {
+          "type": "string",
+          "format": "machine",
+          "x-os": [
+            "darwin",
+            "linux"
+          ]
+        },
+        "maxItems": 1,
+        "uniqueItems": true
+      }
+    }
+  },
+  "contributes": {
+    "api": [
+      {
+        "id": "client-actions",
+        "prefix": "codex-micro",
+        "routes": [
+          "GET /status"
+        ],
+        "features": [
+          "client_surface_bridge"
+        ],
+        "events": [
+          "client_surface_command"
+        ]
+      }
+    ],
+    "events": [
+      {
+        "id": "agent-status",
+        "subscribe": [
+          "agent.changed",
+          "agent.needs_you",
+          "agent.finished"
+        ]
+      }
+    ],
+    "ui": [
+      {
+        "id": "codex-micro",
+        "title": "Codex Micro",
+        "placement": "nav_page",
+        "icon": "plug",
+        "fallback_ui": "declarative",
+        "web_bundle": {
+          "tier": "privileged",
+          "entry": "index.html",
+          "allowed_queries": [
+            "workbench_state"
+          ],
+          "allowed_actions": [
+            "advance_calibration",
+            "apply_all_slot_mode",
+            "apply_preset",
+            "assign_slot",
+            "cancel_calibration",
+            "export_keymap",
+            "import_keymap",
+            "open_privacy_settings",
+            "reconnect_device",
+            "retry_calibration_step",
+            "save_binding",
+            "set_lights_config",
+            "set_slot_mode",
+            "start_calibration",
+            "test_led",
+            "undo_keymap"
+          ],
+          "files": [
+            {
+              "path": "app.js",
+              "sha256": "ab01c4efb765d5ae3b93f99e29c3947b040d2660baa58a19278235a2df333ae1",
+              "bytes": 98261
+            },
+            {
+              "path": "bridge.js",
+              "sha256": "0475d0bbb178dba2c1fb165d942d22df365fa6f443f88bb6c37f9a11355f0332",
+              "bytes": 8965
+            },
+            {
+              "path": "i18n.js",
+              "sha256": "a6910633ebf2bd8388ec08fa28db8d03e9b767df2e791730387072a982165f27",
+              "bytes": 56315
+            },
+            {
+              "path": "icons.js",
+              "sha256": "069197457ddd940d02c28ebe348099393c051d25855715e24be5eeb5a71b2a4f",
+              "bytes": 6567
+            },
+            {
+              "path": "index.html",
+              "sha256": "40105fd536449c824aac55628653e0fb82452cfbd213790e8d1191208a9bc57e",
+              "bytes": 557
+            },
+            {
+              "path": "styles.css",
+              "sha256": "9c5d852aa0cc38b81c7a124c4f355d47db41a45206e703692f1c3ef3214a0ea5",
+              "bytes": 43492
+            }
+          ]
+        }
+      },
+      {
+        "id": "declarative",
+        "title": "Codex Micro",
+        "placement": "extension_page"
+      }
+    ]
+  }
+}
