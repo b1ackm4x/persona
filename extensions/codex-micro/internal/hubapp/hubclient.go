@@ -5,7 +5,7 @@
 //     hid.set_leds to the configured node via nodes.call
 //   - Processes node.event (hid.key_event, hid.device_state) through the zero-latency
 //     gesture engine and broadcasts client_surface_command v1 events via api.broadcast
-//   - Serves GET /api/v1/codex-micro/status, declarative fallback UI, and all 15
+//   - Serves GET /api/v1/codex-micro/status, declarative fallback UI, and all 16
 //     privileged web_bundle RPC actions + workbench_state query.
 package hubapp
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/gestures"
+	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/hid"
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/nodehid"
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/protocol"
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/rgb"
@@ -18,12 +19,14 @@ import (
 )
 
 type mockBroadcaster struct {
-	mu          sync.Mutex
-	broadcasts  []ClientSurfaceCommand
-	invalidates []string
-	ledCalls    []nodehid.SetLEDsParams
-	testCalls   []nodehid.TestLEDParams
-	reconnects  int
+	mu           sync.Mutex
+	broadcasts   []ClientSurfaceCommand
+	invalidates  []string
+	ledCalls     []nodehid.SetLEDsParams
+	testCalls    []nodehid.TestLEDParams
+	reconnects   int
+	privacyOpens int
+	lastMachine  string
 }
 
 func (m *mockBroadcaster) APIBroadcast(_ context.Context, event string, payload any) error {
@@ -46,11 +49,24 @@ func (m *mockBroadcaster) Invalidate(contribution string) error {
 	return nil
 }
 
-func (m *mockBroadcaster) CallNode(_ context.Context, _ string, method string, params, out any) error {
+func (m *mockBroadcaster) CallNode(_ context.Context, machine string, method string, params, out any) error {
 	raw, _ := json.Marshal(params)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.lastMachine = machine
 	switch method {
+	case "hid." + nodehid.MethodOpenPrivacySettings:
+		m.privacyOpens++
+		if dst, ok := out.(*hid.PrivacyAssistResult); ok {
+			*dst = hid.PrivacyAssistResult{
+				Supported:       true,
+				Prompted:        true,
+				SettingsOpened:  true,
+				ProgramRevealed: true,
+				PrivacyProgram:  "/Applications/Persona Link.app",
+				DisplayName:     "Persona Link",
+			}
+		}
 	case "hid." + nodehid.MethodSetLEDs:
 		var p nodehid.SetLEDsParams
 		_ = json.Unmarshal(raw, &p)

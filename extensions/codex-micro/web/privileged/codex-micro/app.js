@@ -171,6 +171,7 @@ export function bindingsSemanticallyEqual(keyCode, a, b, safeActions = []) {
 
 export function translateErrorWithCatalog(err, s, fallbackKey = "errGeneric") {
   const code = String(err?.code || "").trim();
+  if (code === "no_machine_selected") return s.errNoMachine;
   if (code === "forbidden_action") return s.errForbiddenAction;
   if (code === "nothing_to_undo") return s.errNothingToUndo;
   if (code === "calibration_inactive") return s.errCalibrationInactive || s[fallbackKey] || s.errGeneric;
@@ -521,7 +522,7 @@ async function runMutation(
 }
 
 /* =========================================================
-   Synchronous Click-Gesture Action Handlers (All 15 RPCs)
+   Synchronous Click-Gesture Action Handlers (All 16 RPCs)
    ========================================================= */
 
 function handleReconnect() {
@@ -530,6 +531,12 @@ function handleReconnect() {
     beforeRender: () => {
       uiState.dismissedNoticeKey = "";
     },
+  });
+}
+
+function handleOpenPrivacySettings() {
+  return runMutation("open_privacy_settings", {}, {
+    successToastKey: "toastPrivacyOpened",
   });
 }
 
@@ -910,6 +917,8 @@ function buildDeviceSection(snap, s) {
   const cal = snap.calibration || {};
   const slots = Array.isArray(snap.slots) ? snap.slots : [];
   const pinnedCount = slots.filter((sl) => sl && (sl.pinned || (sl.machine_id && sl.session_id))).length;
+  const hasMachine = Boolean(String(snap.machine_id || "").trim());
+  const isOnline = hasMachine && Boolean(dev.connected);
 
   const info = el("div", "micro-strip-info");
   const nameRow = el("div", "micro-strip-name");
@@ -924,9 +933,9 @@ function buildDeviceSection(snap, s) {
   const metaRow = el("div", "micro-strip-meta");
   const connItem = el("span", "micro-strip-meta-item");
   connItem.dataset.testid = "micro-connection-status";
-  connItem.appendChild(el("span", dev.connected ? "micro-conn-dot is-online" : "micro-conn-dot"));
+  connItem.appendChild(el("span", isOnline ? "micro-conn-dot is-online" : "micro-conn-dot"));
 
-  if (dev.connected) {
+  if (isOnline) {
     const parts = [s.connOnline, transportShortText(dev.transport, s)];
     if (dev.battery > 0 || dev.is_charging) {
       parts.push(s.batteryText(dev.battery || 100, Boolean(dev.is_charging)));
@@ -935,7 +944,7 @@ function buildDeviceSection(snap, s) {
     metaRow.appendChild(connItem);
     metaRow.appendChild(el("span", "micro-strip-meta-item", s.stripBoundCount(pinnedCount)));
   } else {
-    connItem.appendChild(el("span", "", s.connOffline));
+    connItem.appendChild(el("span", "", hasMachine ? s.connOffline : s.connNoMachine));
     metaRow.appendChild(connItem);
     metaRow.appendChild(el("span", "micro-strip-meta-item", s.stripEditableHint));
   }
@@ -950,7 +959,7 @@ function buildDeviceSection(snap, s) {
       reconnecting ? s.btnReconnecting : s.btnReconnect,
       handleReconnect,
       {
-        disabled: Boolean(uiState.busyAction),
+        disabled: !hasMachine || Boolean(uiState.busyAction),
         testId: "micro-reconnect",
       }
     )
@@ -1011,8 +1020,20 @@ function buildDeviceSection(snap, s) {
   let noticeKey = "";
   let noticeText = "";
   let showCalCta = false;
+  let showPrivacyCta = false;
 
-  if (!dev.connected) {
+  if (!hasMachine) {
+    noticeKey = "setup:no_machine";
+    noticeText = s.errNoMachine;
+  } else if (Boolean(dev.needs_input_monitoring)) {
+    const progName = String(dev.privacy_program_name || "").trim();
+    noticeKey = `privacy:input_monitoring:${progName}`;
+    noticeText =
+      typeof s.formatMacInputMonitoring === "function"
+        ? s.formatMacInputMonitoring(progName)
+        : s.errMacInputMonitoring;
+    showPrivacyCta = true;
+  } else if (!dev.connected) {
     const friendly = formatFriendlyDeviceError(snap, s);
     noticeKey = `offline:${friendly.kind}:${String(dev.last_error || "")}`;
     noticeText = friendly.text;
@@ -1029,6 +1050,14 @@ function buildDeviceSection(snap, s) {
     const bar = el("div", "micro-notice-bar");
     bar.dataset.testid = "micro-notice-bar";
     bar.appendChild(el("div", "micro-notice-text", noticeText));
+    if (showPrivacyCta) {
+      bar.appendChild(
+        btn("micro-btn", s.btnOpenPrivacySettings, handleOpenPrivacySettings, {
+          disabled: Boolean(uiState.busyAction),
+          testId: "micro-open-privacy",
+        })
+      );
+    }
     if (showCalCta) {
       bar.appendChild(
         btn("micro-btn", s.btnStartCalibrationShort, () => handleStartCalibration(true), {

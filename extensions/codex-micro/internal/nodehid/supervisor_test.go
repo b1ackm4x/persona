@@ -388,3 +388,314 @@ func TestSupervisorTestLEDAutoTurnOffWhenLastSentNilAndNotPermittedHint(t *testi
 		}
 	}
 }
+
+type closeTrackingTransport struct {
+	*hid.MockTransport
+	onClose func()
+}
+
+func (c *closeTrackingTransport) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.MockTransport.Close()
+}
+
+func isAllOffEntries(entries [6]protocol.LightEntry) bool {
+	for _, e := range entries {
+		if e.C != 0 || e.B != 0 || e.E != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSupervisorGracefulShutdownTurnsOffAllLEDsBeforeClose(t *testing.T) {
+	baseMock := hid.NewMockTransport(hid.DeviceInfo{
+		Path:      "iokit:ble",
+		Product:   "Codex Micro",
+		Transport: hid.TransportBLE,
+	})
+
+	var (
+		mu     sync.Mutex
+		events []string
+		dec    = protocol.NewDecoder()
+	)
+	tr := &closeTrackingTransport{
+		MockTransport: baseMock,
+		onClose: func() {
+			mu.Lock()
+			events = append(events, "close")
+			mu.Unlock()
+		},
+	}
+
+	baseMock.SetOnWrite(func(frame [protocol.ReportBytes]byte) error {
+		mu.Lock()
+		msgs := dec.Feed(frame)
+		mu.Unlock()
+
+		for _, msg := range msgs {
+			if msg.ID == nil {
+				continue
+			}
+			id := *msg.ID
+			switch msg.Method {
+			case protocol.MethodDeviceStatus:
+				go baseMock.PushLine(fmt.Sprintf(
+					`{"id":%d,"result":{"version":%q,"profile_index":0,"layer_index":0,"battery":93,"is_charging":false}}`,
+					id, protocol.FirmwareOfficial063,
+				))
+			case protocol.MethodSetLights:
+				var entries [6]protocol.LightEntry
+				_ = json.Unmarshal(msg.Params, &entries)
+				label := "leds_lit"
+				if isAllOffEntries(entries) {
+					label = "leds_all_off"
+				}
+				mu.Lock()
+				events = append(events, label)
+				mu.Unlock()
+				go baseMock.PushLine(fmt.Sprintf(`{"id":%d,"result":true}`, id))
+			}
+		}
+		return nil
+	})
+
+	sup := New(Config{
+		TransportFactory:   func() hid.Transport { return tr },
+		KeepaliveInterval:  10 * time.Second,
+		RPCTimeout:         500 * time.Millisecond,
+		ShutdownLEDTimeout: 280 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	sup.Start(ctx)
+
+	waitUntil(t, "connected before shutdown", func() bool {
+		return sup.Status().Connected
+	})
+
+	litEntries := protocol.BuildLightEntries([6][3]uint8{
+		{37, 99, 235},
+		{230, 138, 0},
+	}, nil)
+	raw, _ := json.Marshal(SetLEDsParams{Entries: litEntries, WaitAck: true})
+	resAny, err := sup.HandleRPC(ctx, MethodSetLEDs, raw)
+	if err != nil {
+		t.Fatalf("HandleRPC set_leds: %v", err)
+	}
+	if res := resAny.(LEDWriteResult); !res.OK || !res.Acked {
+		t.Fatalf("expected initial lit set_leds acked=true, got %+v", res)
+	}
+
+	// Cancel context (simulating disable/uninstall/lease expiry) and wait for graceful shutdown.
+	start := time.Now()
+	cancel()
+	sup.WaitShutdown(450 * time.Millisecond)
+	elapsed := time.Since(start)
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("WaitShutdown took %v, expected <= 400ms", elapsed)
+	}
+
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	mu.Unlock()
+
+	idxOff := -1
+	idxClose := -1
+	for i, ev := range gotEvents {
+		if ev == "leds_all_off" && idxOff < 0 {
+			idxOff = i
+		}
+		if ev == "close" && idxClose < 0 {
+			idxClose = i
+		}
+	}
+	if idxOff < 0 || idxClose < 0 || idxOff >= idxClose {
+		t.Fatalf("expected 6-LED all-off frame strictly BEFORE transport Close(), got events=%v", gotEvents)
+	}
+}
+
+func TestSupervisorGracefulShutdownWhenDisconnectedIsFast(t *testing.T) {
+	sup := New(Config{
+		TransportFactory: func() hid.Transport {
+			m := hid.NewMockTransport(hid.DeviceInfo{})
+			m.SetOpenError(hid.ErrDeviceNotFound)
+			return m
+		},
+		BackoffMin: 5 * time.Second,
+		BackoffMax: 5 * time.Second,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sup.Start(ctx)
+
+	waitUntil(t, "supervisor enters disconnected backoff", func() bool {
+		return sup.Status().ReconnectAttempts >= 1
+	})
+
+	start := time.Now()
+	cancel()
+	sup.WaitShutdown(450 * time.Millisecond)
+	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+		t.Fatalf("disconnected WaitShutdown took %v, expected < 100ms", elapsed)
+	}
+}
+
+func TestSupervisorColdWakeSingleAutoRetryOnLightAckTimeout(t *testing.T) {
+	mock := hid.NewMockTransport(hid.DeviceInfo{
+		Path:      "iokit:ble",
+		Product:   "Codex Micro",
+		Transport: hid.TransportBLE,
+	})
+
+	var (
+		decMu         sync.Mutex
+		dec           = protocol.NewDecoder()
+		lightAttempts atomic.Int32
+		dropAllAcks   atomic.Bool
+	)
+	mock.SetOnWrite(func(frame [protocol.ReportBytes]byte) error {
+		decMu.Lock()
+		msgs := dec.Feed(frame)
+		decMu.Unlock()
+
+		for _, msg := range msgs {
+			if msg.ID == nil {
+				continue
+			}
+			id := *msg.ID
+			switch msg.Method {
+			case protocol.MethodDeviceStatus:
+				go mock.PushLine(fmt.Sprintf(
+					`{"id":%d,"result":{"version":%q,"profile_index":0,"layer_index":0,"battery":84,"is_charging":false}}`,
+					id, protocol.FirmwareReplica0146,
+				))
+			case protocol.MethodSetLights:
+				attempt := lightAttempts.Add(1)
+				if dropAllAcks.Load() || attempt == 1 {
+					// Simulate BLE cold-wake swallowing the first v.oai.thstatus ACK.
+					continue
+				}
+				go mock.PushLine(fmt.Sprintf(`{"id":%d,"result":true}`, id))
+			}
+		}
+		return nil
+	})
+
+	sup := New(Config{
+		TransportFactory:  func() hid.Transport { return mock },
+		KeepaliveInterval: 10 * time.Second,
+		RPCTimeout:        40 * time.Millisecond,
+		LightRetryDelay:   15 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sup.Start(ctx)
+
+	waitUntil(t, "connected over BLE", func() bool {
+		return sup.Status().Connected
+	})
+
+	entries := protocol.BuildLightEntries([6][3]uint8{{37, 99, 235}}, nil)
+	reqRaw, _ := json.Marshal(SetLEDsParams{Entries: entries, WaitAck: true})
+	resAny, err := sup.HandleRPC(ctx, MethodSetLEDs, reqRaw)
+	if err != nil {
+		t.Fatalf("HandleRPC set_leds with cold-wake retry: %v", err)
+	}
+	res := resAny.(LEDWriteResult)
+	if !res.OK || !res.Acked {
+		t.Fatalf("expected second attempt to succeed transparently, got %+v", res)
+	}
+	if got := lightAttempts.Load(); got != 2 {
+		t.Fatalf("expected 2 total v.oai.thstatus attempts (1 initial + 1 retry), got %d", got)
+	}
+
+	// Verify bounded single retry: if both attempts time out, stop at 2 attempts (no infinite loop).
+	lightAttempts.Store(0)
+	dropAllAcks.Store(true)
+	resAny, err = sup.HandleRPC(ctx, MethodSetLEDs, reqRaw)
+	if err != nil {
+		t.Fatalf("HandleRPC set_leds double timeout: %v", err)
+	}
+	res = resAny.(LEDWriteResult)
+	if res.OK || res.ErrorCode != "light_ack_timeout" {
+		t.Fatalf("expected light_ack_timeout when both attempts time out, got %+v", res)
+	}
+	if got := lightAttempts.Load(); got != 2 {
+		t.Fatalf("expected bounded 2 attempts max when ACKs never arrive, got %d", got)
+	}
+}
+
+func TestSupervisorOpenPrivacySettingsAndPermissionDeniedPropagation(t *testing.T) {
+	var (
+		allowOpen      atomic.Bool
+		openPrivCalled atomic.Int32
+	)
+
+	sup := New(Config{
+		TransportFactory: func() hid.Transport {
+			m := hid.NewMockTransport(hid.DeviceInfo{
+				Path:      "iokit:ble",
+				Product:   "Codex Micro",
+				Transport: hid.TransportBLE,
+			})
+			if !allowOpen.Load() {
+				m.SetOpenError(fmt.Errorf("%w: IOHIDDeviceOpen not permitted (0xe00002e2)", hid.ErrPermissionDenied))
+			}
+			return m
+		},
+		PrivacyProgramPath: func() (string, string) {
+			return "/Applications/Persona Link.app", "Persona Link"
+		},
+		OpenPrivacySettings: func(_ context.Context) (hid.PrivacyAssistResult, error) {
+			openPrivCalled.Add(1)
+			return hid.PrivacyAssistResult{
+				Supported:       true,
+				Prompted:        true,
+				SettingsOpened:  true,
+				ProgramRevealed: true,
+				PrivacyProgram:  "/Applications/Persona Link.app",
+				DisplayName:     "Persona Link",
+			}, nil
+		},
+		BackoffMin: 20 * time.Millisecond,
+		BackoffMax: 40 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sup.Start(ctx)
+
+	waitUntil(t, "NeedsInputMonitoring propagated on ErrPermissionDenied", func() bool {
+		st := sup.Status()
+		return st.NeedsInputMonitoring &&
+			st.PrivacyProgram == "/Applications/Persona Link.app" &&
+			st.PrivacyProgramName == "Persona Link" &&
+			st.LastError == "macOS Input Monitoring permission required"
+	})
+
+	// Reject unknown fields on open_privacy_settings.
+	if _, err := sup.HandleRPC(ctx, MethodOpenPrivacySettings, json.RawMessage(`{"unexpected":true}`)); err == nil {
+		t.Fatal("expected open_privacy_settings to reject unknown JSON fields")
+	}
+
+	// Succeed on empty JSON object {}.
+	resAny, err := sup.HandleRPC(ctx, MethodOpenPrivacySettings, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("HandleRPC open_privacy_settings: %v", err)
+	}
+	res := resAny.(hid.PrivacyAssistResult)
+	if !res.Supported || !res.SettingsOpened || !res.ProgramRevealed || res.DisplayName != "Persona Link" || openPrivCalled.Load() != 1 {
+		t.Fatalf("unexpected OpenPrivacySettings result: %+v (calls=%d)", res, openPrivCalled.Load())
+	}
+
+	// Once permission is granted and device connects, NeedsInputMonitoring and PrivacyProgram clear cleanly.
+	allowOpen.Store(true)
+	sup.TriggerReconnect()
+	waitUntil(t, "connected state clears NeedsInputMonitoring", func() bool {
+		st := sup.Status()
+		return st.Connected && !st.NeedsInputMonitoring && st.PrivacyProgram == "" && st.PrivacyProgramName == "" && st.LastError == ""
+	})
+}

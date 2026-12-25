@@ -45,7 +45,8 @@
     "machines": "machines",
     "keep_running": "lease",
     "permissions": {
-      "files": true
+      "files": true,
+      "macos_privacy": true
     }
   },
   "permissions": {
@@ -72,20 +73,6 @@
         },
         "maxItems": 1,
         "uniqueItems": true
-      },
-      "lights_enabled": {
-        "type": "boolean",
-        "title": "启用 RGB 状态灯",
-        "description": "根据 6 个槽位对话的实时运行与待处理状态自动更新按键背光。",
-        "default": true
-      },
-      "brightness": {
-        "type": "integer",
-        "title": "灯光亮度",
-        "description": "RGB 状态灯亮度百分比（10–100）。",
-        "minimum": 10,
-        "maximum": 100,
-        "default": 80
       }
     }
   },
@@ -136,6 +123,7 @@
             "cancel_calibration",
             "export_keymap",
             "import_keymap",
+            "open_privacy_settings",
             "reconnect_device",
             "retry_calibration_step",
             "save_binding",
@@ -148,8 +136,8 @@
           "files": [
             {
               "path": "app.js",
-              "sha256": "1abfeb07fd4b3dd6134df528465aea5ddfb1c5eaed0a2d5a68ab856142af95d2",
-              "bytes": 97168
+              "sha256": "ab01c4efb765d5ae3b93f99e29c3947b040d2660baa58a19278235a2df333ae1",
+              "bytes": 98261
             },
             {
               "path": "bridge.js",
@@ -158,8 +146,8 @@
             },
             {
               "path": "i18n.js",
-              "sha256": "5e1a3dfe201e7fbbaee0d105e2fb7a408b4b02be4caa02f429d7d0e3a1f0043a",
-              "bytes": 53748
+              "sha256": "a6910633ebf2bd8388ec08fa28db8d03e9b767df2e791730387072a982165f27",
+              "bytes": 56315
             },
             {
               "path": "icons.js",

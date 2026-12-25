@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/hid"
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/keymap"
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/nodehid"
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/protocol"
@@ -34,6 +35,7 @@ const (
 	ActionCancelCalibration    = "cancel_calibration"
 	ActionTestLED              = "test_led"
 	ActionReconnectDevice      = "reconnect_device"
+	ActionOpenPrivacySettings  = "open_privacy_settings"
 	ActionImportKeymap         = "import_keymap"
 	ActionExportKeymap         = "export_keymap"
 )
@@ -236,7 +238,7 @@ func (c *Controller) BuildWorkbenchState(reqLocale string) WorkbenchState {
 }
 
 // DispatchUIAction serves both declarative fallback button taps (when rendered as a declarative
-// nav_page in PR #2A) and all 15 privileged web_bundle RPC actions on "codex-micro".
+// nav_page in PR #2A) and all 16 privileged web_bundle RPC actions on "codex-micro".
 func (c *Controller) DispatchUIAction(ctx context.Context, r *ext.UIRequest) (*wire.UIBundleActionResult, error) {
 	if isDeclarativeAction(r.Action) {
 		toast, err := c.runDeclarativeAction(ctx, r)
@@ -494,6 +496,17 @@ func (c *Controller) DispatchUIAction(ctx context.Context, r *ext.UIRequest) (*w
 		}
 		return bundleResult(st, "")
 
+	case ActionOpenPrivacySettings:
+		var empty struct{}
+		if err := decodeBundleParams(r.Params, &empty); err != nil {
+			return nil, err
+		}
+		res, err := c.callNodeOpenPrivacySettings(ctx)
+		if err != nil {
+			return nil, mapKeymapErr(err)
+		}
+		return bundleResult(res, "")
+
 	case ActionImportKeymap:
 		var p struct {
 			KeymapJSON string          `json:"keymap_json"`
@@ -582,7 +595,7 @@ func (c *Controller) callNodeTestLED(ctx context.Context, p nodehid.TestLEDParam
 	if machine == "" || hub == nil {
 		return nodehid.LEDWriteResult{OK: false, ErrorCode: "no_machine", Message: "no host computer selected"}, nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	var out nodehid.LEDWriteResult
 	if err := hub.CallNode(cctx, machine, "hid."+nodehid.MethodTestLED, p, &out); err != nil {
@@ -607,4 +620,33 @@ func (c *Controller) callNodeReconnect(ctx context.Context) (nodehid.DeviceState
 	}
 	c.applyDeviceState(ctx, st)
 	return st, nil
+}
+
+func (c *Controller) callNodeOpenPrivacySettings(ctx context.Context) (hid.PrivacyAssistResult, error) {
+	c.mu.RLock()
+	machine := c.cfg.SelectedMachine()
+	hub := c.hub
+	c.mu.RUnlock()
+	if machine == "" {
+		return hid.PrivacyAssistResult{}, &ext.Error{
+			Code:    "no_machine_selected",
+			Message: "no host computer selected",
+		}
+	}
+	if hub == nil {
+		return hid.PrivacyAssistResult{}, &ext.Error{
+			Code:    "node_call_failed",
+			Message: "hub unavailable",
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var out hid.PrivacyAssistResult
+	if err := hub.CallNode(cctx, machine, "hid."+nodehid.MethodOpenPrivacySettings, map[string]any{}, &out); err != nil {
+		return hid.PrivacyAssistResult{}, &ext.Error{
+			Code:    "node_call_failed",
+			Message: err.Error(),
+		}
+	}
+	return out, nil
 }

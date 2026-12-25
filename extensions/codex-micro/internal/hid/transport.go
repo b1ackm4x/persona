@@ -24,9 +24,20 @@ const (
 // Standard transport errors.
 var (
 	ErrDeviceNotFound      = errors.New("hid: codex micro device not found")
+	ErrPermissionDenied    = errors.New("hid: input monitoring permission required")
 	ErrTransportClosed     = errors.New("hid: transport closed")
 	ErrUnsupportedPlatform = errors.New("hid: unsupported platform")
 )
+
+// PrivacyAssistResult reports what OpenPrivacySettings performed on the local node.
+type PrivacyAssistResult struct {
+	Supported       bool   `json:"supported"`
+	Prompted        bool   `json:"prompted"`
+	SettingsOpened  bool   `json:"settings_opened"`
+	ProgramRevealed bool   `json:"program_revealed"`
+	PrivacyProgram  string `json:"privacy_program,omitempty"`
+	DisplayName     string `json:"display_name,omitempty"`
+}
 
 // DeviceInfo describes an opened Codex Micro HID interface.
 type DeviceInfo struct {

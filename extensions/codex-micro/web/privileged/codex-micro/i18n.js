@@ -36,6 +36,7 @@ const CATALOG = {
     // Section 1: Device card & inline notice
     connOnline: "已连接",
     connOffline: "未连接",
+    connNoMachine: "未选择小键盘所在电脑",
     transportUsb: "USB",
     transportBle: "蓝牙",
     transportDual: "在线",
@@ -53,9 +54,16 @@ const CATALOG = {
     dismissNoticeAria: "关闭提示",
 
     // Friendly Error & Permission Guidance
-    errNoMachine: "尚未指定连接小键盘的电脑，请在扩展设置中选择一台 Mac 或 Linux 电脑。",
+    errNoMachine: "尚未选择连接小键盘的电脑。请在此扩展的配置中选择连接了小键盘的 Mac 或 Linux 电脑。",
     errMacInputMonitoring:
-      "需要开启 macOS「输入监控」权限：前往「系统设置 › 隐私与安全性 › 输入监控」，开启 Persona Link 后点击“一键重连”。",
+      "macOS 访问蓝牙小键盘需要一次性开启「输入监控」授权：请在「系统设置 › 隐私与安全性 › 输入监控」中开启对应程序，完成后点击“一键重连”。",
+    formatMacInputMonitoring: (progName) => {
+      const name = typeof progName === "string" ? progName.trim() : "";
+      return name
+        ? `macOS 访问蓝牙小键盘需要一次性开启「输入监控」授权：请在系统设置中勾选允许「${name}」，完成后点击“一键重连”。`
+        : "macOS 访问蓝牙小键盘需要一次性开启「输入监控」授权：请在「系统设置 › 隐私与安全性 › 输入监控」中开启对应程序，完成后点击“一键重连”。";
+    },
+    btnOpenPrivacySettings: "打开授权设置",
     errLinuxPermission: "所选电脑尚未授予小键盘访问权限，请配置本地设备读写规则后点击“一键重连”。",
     errNotAttached: "小键盘已断开连接，挂起的手势和预览已清空。需要时可点击“一键重连”。",
     errNodeOffline: "所选电脑当前不在线，请确认该电脑上的 Persona Link 正在运行。",
@@ -379,6 +387,7 @@ const CATALOG = {
     toastSlotsCleared: "已清空固定的对话绑定",
     toastLightsUpdated: "灯光设置已更新",
     toastReconnectSent: "已发起一键重连",
+    toastPrivacyOpened: "已在所选 Mac 上打开输入监控授权设置",
     toastTestLedOk: "已点亮测试灯光",
     toastTestLedFail: "设备暂未确认本次灯光测试",
     toastCalibrationDone: "灯位校准完成，状态灯已开启",
@@ -406,6 +415,7 @@ const CATALOG = {
 
     connOnline: "Connected",
     connOffline: "Not connected",
+    connNoMachine: "No computer selected",
     transportUsb: "USB",
     transportBle: "Bluetooth",
     transportDual: "Online",
@@ -422,9 +432,17 @@ const CATALOG = {
     moreMenuAria: "More actions",
     dismissNoticeAria: "Dismiss notice",
 
-    errNoMachine: "No computer selected yet. Choose the Mac or Linux computer with your keypad in extension settings.",
+    errNoMachine:
+      "No computer selected yet. Choose the Mac or Linux computer connected to your keypad in this extension’s configuration.",
     errMacInputMonitoring:
-      "macOS Input Monitoring permission is required: enable Persona Link in System Settings › Privacy & Security › Input Monitoring, then click Reconnect.",
+      "Bluetooth keypad access on macOS needs one-time Input Monitoring approval in System Settings › Privacy & Security › Input Monitoring, then click Reconnect.",
+    formatMacInputMonitoring: (progName) => {
+      const name = typeof progName === "string" ? progName.trim() : "";
+      return name
+        ? `Bluetooth keypad access on macOS needs one-time Input Monitoring approval for “${name}”. Enable it in System Settings, then click Reconnect.`
+        : "Bluetooth keypad access on macOS needs one-time Input Monitoring approval in System Settings › Privacy & Security › Input Monitoring, then click Reconnect.";
+    },
+    btnOpenPrivacySettings: "Open Privacy Settings",
     errLinuxPermission: "Device access permission is missing on the selected Linux computer. Configure local device access and click Reconnect.",
     errNotAttached: "The keypad disconnected and pending gestures were cleared. Click Reconnect when ready.",
     errNodeOffline: "The selected computer is offline. Confirm Persona Link is running on that computer.",
@@ -737,6 +755,7 @@ const CATALOG = {
     toastSlotsCleared: "Cleared pinned conversation bindings",
     toastLightsUpdated: "Lighting settings updated",
     toastReconnectSent: "Reconnect requested",
+    toastPrivacyOpened: "Opened Input Monitoring settings on your Mac",
     toastTestLedOk: "Key light test triggered",
     toastTestLedFail: "Device did not acknowledge the light test",
     toastCalibrationDone: "6-key light calibration complete — status lights enabled",
@@ -764,6 +783,7 @@ const CATALOG = {
 
     connOnline: "接続済み",
     connOffline: "未接続",
+    connNoMachine: "パソコン未選択",
     transportUsb: "USB",
     transportBle: "Bluetooth",
     transportDual: "オンライン",
@@ -780,9 +800,17 @@ const CATALOG = {
     moreMenuAria: "その他の操作",
     dismissNoticeAria: "通知を閉じる",
 
-    errNoMachine: "接続先のコンピュータが未選択です。拡張機能の設定から Mac または Linux を選択してください。",
+    errNoMachine:
+      "キーパッドを接続するパソコンが未選択です。この拡張機能の設定から Mac または Linux パソコンを選択してください。",
     errMacInputMonitoring:
-      "macOS の「入力監視」権限が必要です：「システム設定 › プライバシーとセキュリティ › 入力監視」で Persona Link を許可してから「再接続」を押してください。",
+      "macOS で Bluetooth キーパッドを使うには一度だけ「システム設定 › プライバシーとセキュリティ › 入力監視」での許可が必要です。許可後に「再接続」を押してください。",
+    formatMacInputMonitoring: (progName) => {
+      const name = typeof progName === "string" ? progName.trim() : "";
+      return name
+        ? `macOS で Bluetooth キーパッドを使うには一度だけ「${name}」への「入力監視」の許可が必要です。システム設定でオンにしてから「再接続」を押してください。`
+        : "macOS で Bluetooth キーパッドを使うには一度だけ「システム設定 › プライバシーとセキュリティ › 入力監視」での許可が必要です。許可後に「再接続」を押してください。";
+    },
+    btnOpenPrivacySettings: "プライバシー設定を開く",
     errLinuxPermission: "選択された Linux コンピュータでデバイスのアクセス権限が不足しています。設定後に「再接続」を押してください。",
     errNotAttached: "キーパッドが切断され、保留中の操作をクリアしました。必要に応じて「再接続」を押してください。",
     errNodeOffline: "選択されたコンピュータがオフラインです。Persona Link の起動を確認してください。",
@@ -1095,6 +1123,7 @@ const CATALOG = {
     toastSlotsCleared: "固定された会話の割り当てを解除しました",
     toastLightsUpdated: "ライト設定を更新しました",
     toastReconnectSent: "再接続をリクエストしました",
+    toastPrivacyOpened: "Mac で入力監視の設定画面を開きました",
     toastTestLedOk: "テスト点灯を送信しました",
     toastTestLedFail: "テスト点灯の応答を確認できませんでした",
     toastCalibrationDone: "6キーライト調整が完了し、ステータスライトが有効になりました",
@@ -1125,18 +1154,24 @@ export function cleanFirmwareVersion(rawVersion) {
 }
 
 export function formatFriendlyDeviceError(state, s) {
-  if (!state?.machine_id) {
+  if (!String(state?.machine_id || "").trim()) {
     return { kind: "no_machine", text: s.errNoMachine };
   }
-  const raw = String(state?.device?.last_error || "").toLowerCase();
+  const dev = state?.device || {};
+  const raw = String(dev.last_error || "").toLowerCase();
+  if (dev.needs_input_monitoring || raw.includes("input monitoring") || raw.includes("not permitted")) {
+    const progName = String(dev.privacy_program_name || "").trim();
+    const text =
+      typeof s.formatMacInputMonitoring === "function"
+        ? s.formatMacInputMonitoring(progName)
+        : s.errMacInputMonitoring;
+    return { kind: "input_monitoring", text };
+  }
   if (!raw) {
     return { kind: "disconnected", text: s.errDisconnectedGeneric };
   }
   if (raw.includes("no host computer") || raw.includes("no node configured")) {
     return { kind: "no_machine", text: s.errNoMachine };
-  }
-  if (raw.includes("input monitoring") || raw.includes("not permitted")) {
-    return { kind: "input_monitoring", text: s.errMacInputMonitoring };
   }
   if (raw.includes("permission denied") || raw.includes("udev")) {
     return { kind: "linux_permission", text: s.errLinuxPermission };

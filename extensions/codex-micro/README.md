@@ -16,7 +16,7 @@ Connect the **Codex Micro** desktop macro keypad (USB HID and Bluetooth LE HID) 
 
 ### Host Setup
 
-- **macOS**: Plug-and-play over USB-C or macOS Bluetooth settings. The extension opens only the vendor HID collection (`0xFF00 / 0x01`) with `kIOHIDOptionsTypeNone` without seizing the keyboard interface; if macOS TCC denies access (`kIOReturnNotPermitted` / `0xE00002E2`), grant **Input Monitoring** permission to `persona-link` (or the host terminal) under **System Settings > Privacy & Security > Input Monitoring**.
+- **macOS**: Plug-and-play over USB-C or macOS Bluetooth settings. The extension opens only the matched vendor HID device (`0xFF00 / 0x01`) via targeted `IOHIDDeviceOpen` with `kIOHIDOptionsTypeNone` (without calling blanket `IOHIDManagerOpen` or seizing the keyboard interface); if macOS TCC denies access (`kIOReturnNotPermitted` / `0xE00002E2`), it triggers a one-shot `IOHIDRequestAccess` prompt and surfaces a one-click **Open Privacy Settings** action in the workbench to open **System Settings > Privacy & Security > Input Monitoring** and reveal the host program in Finder.
 - **Linux**: Grant read/write access to the vendor `hidraw` device node with a udev rule (`/etc/udev/rules.d/70-codex-micro.rules`):
 
   ```udev
@@ -49,4 +49,4 @@ Keymap v2 is stored in `data_dir/keymap.json` with atomic writes and single-step
 ## UI RPC Contract (`codex-micro`)
 
 - **`ui.query`**: `"workbench_state"` returns live device status, 16 key bindings, 6 resolved slots, candidate sessions, 18 safe actions, 20 settings targets, undo availability, lights config, and 6-step calibration progress.
-- **`ui.action`**: `save_binding`, `apply_preset`, `set_slot_mode`, `apply_all_slot_mode`, `undo_keymap`, `set_lights_config`, `assign_slot`, `start_calibration`, `advance_calibration`, `retry_calibration_step`, `cancel_calibration`, `test_led`, `reconnect_device`, `import_keymap`, `export_keymap` (plus declarative fallback actions for mobile and older hubs).
+- **`ui.action`**: `save_binding`, `apply_preset`, `set_slot_mode`, `apply_all_slot_mode`, `undo_keymap`, `set_lights_config`, `assign_slot`, `start_calibration`, `advance_calibration`, `retry_calibration_step`, `cancel_calibration`, `test_led`, `reconnect_device`, `open_privacy_settings`, `import_keymap`, `export_keymap` (plus declarative fallback actions for mobile and older hubs).

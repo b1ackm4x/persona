@@ -725,7 +725,7 @@ func (c *Controller) pushLEDsToNode(ctx context.Context, entries [6]protocol.Lig
 	if machine == "" || hub == nil {
 		return nodehid.LEDWriteResult{OK: false, ErrorCode: "no_machine", Message: "no node configured"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	var out nodehid.LEDWriteResult
 	err := hub.CallNode(cctx, machine, "hid."+nodehid.MethodSetLEDs, nodehid.SetLEDsParams{

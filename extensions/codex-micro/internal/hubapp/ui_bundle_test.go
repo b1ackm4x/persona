@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/hid"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -96,5 +97,80 @@ func TestAssignSlotClearAllMutualExclusionUnknownFieldsAndUndo(t *testing.T) {
 		!wbRestored.Slots[2].Pinned || wbRestored.Slots[2].SessionID != "sess-b" ||
 		!wbRestored.Slots[4].Pinned || wbRestored.Slots[4].SessionID != "sess-c" {
 		t.Fatalf("expected undo_keymap to restore all 3 pinned slots, got %+v", wbRestored.Slots)
+	}
+}
+
+func TestActionOpenPrivacySettings(t *testing.T) {
+	// 1. Success when a target machine is configured.
+	hub := &mockBroadcaster{}
+	ctrl, err := NewController(Options{
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+		DataDir:     t.TempDir(),
+		Locale:      "en",
+		Config:      ManifestConfig{Machines: []string{"mac-studio"}},
+		Hub:         hub,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	dispatch := func(target *Controller, paramsJSON string) (*wire.UIBundleActionResult, error) {
+		return target.DispatchUIAction(context.Background(), &ext.UIRequest{
+			UIParams: wire.UIParams{
+				Contribution: "codex-micro",
+				Action:       ActionOpenPrivacySettings,
+				Params:       wire.WebBundleValue(paramsJSON),
+			},
+		})
+	}
+
+	// Reject unknown JSON fields via DisallowUnknownFields.
+	if _, err := dispatch(ctrl, `{"unexpected":true}`); err == nil {
+		t.Fatal("expected open_privacy_settings to reject unknown JSON fields")
+	} else {
+		var coded *ext.Error
+		if !errors.As(err, &coded) || coded.Code != "invalid_params" {
+			t.Fatalf("expected invalid_params error, got %v", err)
+		}
+	}
+
+	res, err := dispatch(ctrl, `{}`)
+	if err != nil {
+		t.Fatalf("open_privacy_settings({}): %v", err)
+	}
+	var out hid.PrivacyAssistResult
+	if err := json.Unmarshal(res.Data, &out); err != nil {
+		t.Fatalf("unmarshal PrivacyAssistResult: %v", err)
+	}
+	if !out.Supported || !out.SettingsOpened || !out.ProgramRevealed || out.DisplayName != "Persona Link" {
+		t.Fatalf("unexpected PrivacyAssistResult: %+v", out)
+	}
+	hub.mu.Lock()
+	calls, machine := hub.privacyOpens, hub.lastMachine
+	hub.mu.Unlock()
+	if calls != 1 || machine != "mac-studio" {
+		t.Fatalf("expected 1 nodes.call to mac-studio, got calls=%d machine=%q", calls, machine)
+	}
+
+	// 2. Returns coded no_machine_selected error when no computer is configured.
+	ctrlNoMachine, err := NewController(Options{
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+		DataDir:     t.TempDir(),
+		Locale:      "en",
+		Config:      ManifestConfig{},
+		Hub:         hub,
+	})
+	if err != nil {
+		t.Fatalf("NewController(no machine): %v", err)
+	}
+	_, err = dispatch(ctrlNoMachine, `{}`)
+	if err == nil {
+		t.Fatal("expected open_privacy_settings without configured machine to fail")
+	}
+	var coded *ext.Error
+	if !errors.As(err, &coded) || coded.Code != "no_machine_selected" {
+		t.Fatalf("expected ext.Error(no_machine_selected), got %v", err)
 	}
 }

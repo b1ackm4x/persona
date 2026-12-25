@@ -16,7 +16,7 @@
 
 ### 主机配置
 
-- **macOS**：通过 USB-C 插入或在系统蓝牙中配对后即插即用。驱动仅以非独占方式打开 `0xFF00 / 0x01` 厂商自定义通道（`kIOHIDOptionsTypeNone`），不抢占标准键盘接口；若受管环境中的 macOS TCC 返回权限拒绝（`kIOReturnNotPermitted` / `0xE00002E2`），请在 **系统设置 > 隐私与安全性 > 输入监控** 中为 `persona-link`（或运行宿主的终端应用）开启“输入监控”权限。
+- **macOS**：通过 USB-C 插入或在系统蓝牙中配对后即插即用。驱动仅针对匹配的 `0xFF00 / 0x01` 厂商自定义设备调用精确级 `IOHIDDeviceOpen`（`kIOHIDOptionsTypeNone`，不调用全局 `IOHIDManagerOpen`，不抢占标准键盘接口）；若受管环境中的 macOS TCC 返回权限拒绝（`kIOReturnNotPermitted` / `0xE00002E2`），节点将单次触发 `IOHIDRequestAccess` 自动向系统登记，并在工作台提供一键“打开授权设置”按钮直达 **系统设置 > 隐私与安全性 > 输入监控** 并自动在访达中定位对应程序。
 - **Linux**：为当前登录用户开放 `hidraw` 设备读写权限（新建 `/etc/udev/rules.d/70-codex-micro.rules`）：
 
   ```udev
@@ -49,4 +49,4 @@ Keymap v2 通过原子写持久化在 `data_dir/keymap.json` 中，支持单步�
 ## UI RPC 接口契约（`codex-micro`）
 
 - **`ui.query`**：`"workbench_state"` 返回实时连接/电量/固件信息、16 颗物理键位绑定、6 个对话槽位与 RGB 状态、候选活跃会话列表、18 项安全动作元数据、20 个设置页目标、撤销状态及 6 步灯光校准进度。
-- **`ui.action`**：支持 `save_binding`、`apply_preset`、`set_slot_mode`、`apply_all_slot_mode`、`undo_keymap`、`set_lights_config`、`assign_slot`、`start_calibration`、`advance_calibration`、`retry_calibration_step`、`cancel_calibration`、`test_led`、`reconnect_device`、`import_keymap`、`export_keymap` 共 15 项工作台变更动作，并同时提供移动端与旧版中枢的声明式回退视图动作。
+- **`ui.action`**：支持 `save_binding`、`apply_preset`、`set_slot_mode`、`apply_all_slot_mode`、`undo_keymap`、`set_lights_config`、`assign_slot`、`start_calibration`、`advance_calibration`、`retry_calibration_step`、`cancel_calibration`、`test_led`、`reconnect_device`、`open_privacy_settings`、`import_keymap`、`export_keymap` 共 16 项工作台变更动作，并同时提供移动端与旧版中枢的声明式回退视图动作。

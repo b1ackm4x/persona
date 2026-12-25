@@ -41,7 +41,7 @@ var about = func() struct {
 func main() {
 	switch {
 	case len(os.Args) > 1 && os.Args[1] == "node":
-		ext.Main(nodeProgram())
+		runNodeMain()
 	case len(os.Args) > 1 && os.Args[1] == "manifest":
 		ext.Main(hubProgram())
 	default:

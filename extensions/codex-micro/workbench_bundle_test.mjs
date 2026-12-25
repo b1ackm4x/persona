@@ -85,7 +85,7 @@ const EXPECTED_20_SETTINGS_TARGETS = [
   "workbench",
 ];
 
-const EXPECTED_15_RPC_ACTIONS = [
+const EXPECTED_16_RPC_ACTIONS = [
   "advance_calibration",
   "apply_all_slot_mode",
   "apply_preset",
@@ -93,6 +93,7 @@ const EXPECTED_15_RPC_ACTIONS = [
   "cancel_calibration",
   "export_keymap",
   "import_keymap",
+  "open_privacy_settings",
   "reconnect_device",
   "retry_calibration_step",
   "save_binding",
@@ -140,6 +141,7 @@ function assertValidGoActionPayload(name, params) {
 
   switch (name) {
     case "reconnect_device":
+    case "open_privacy_settings":
     case "undo_keymap":
     case "start_calibration":
     case "cancel_calibration":
@@ -668,10 +670,12 @@ test("manifest web_bundle digests, directory structure, and Go action sync", () 
   assert.equal(bundle.tier, "privileged");
   assert.equal(bundle.entry, "index.html");
   assert.deepEqual(bundle.allowed_queries, ["workbench_state"]);
-  assert.deepEqual(bundle.allowed_actions, EXPECTED_15_RPC_ACTIONS);
+  assert.deepEqual(bundle.allowed_actions, EXPECTED_16_RPC_ACTIONS);
+  assert.deepEqual(manifest?.node?.permissions, { files: true, macos_privacy: true });
+  assert.deepEqual(Object.keys(manifest?.configuration?.properties || {}), ["machines"]);
 
   const uiBundleGo = fs.readFileSync(UI_BUNDLE_GO_PATH, "utf8");
-  for (const act of EXPECTED_15_RPC_ACTIONS) {
+  for (const act of EXPECTED_16_RPC_ACTIONS) {
     assert.ok(uiBundleGo.includes(`"${act}"`), `ui_bundle.go missing action ${act}`);
   }
 
@@ -883,7 +887,7 @@ test("[P0-1] bridge.js invokes persona.actions.invoke SYNCHRONOUSLY before micro
   coord.dispose();
 });
 
-test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15 RPCs & focus/calibration guards", async () => {
+test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 16 RPCs & focus/calibration guards", async () => {
   const { doc, dispatchClick, consumeClickGesture, getClickedNode } = createMiniDom();
   let currentState = makeFixtureState();
   const invokedActions = [];
@@ -1325,13 +1329,65 @@ test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15
     dispatchClick(doc.findByTestId("micro-modal-import"));
     await new Promise((r) => setTimeout(r, 10));
 
-    // Confirm EVERY SINGLE ONE of the 15 allowed ui.action RPCs was exercised via synchronous click!
+    // 16. open_privacy_settings (State 2: macOS Input Monitoring needed + State 1: !machine_id setup state)
+    currentState.machine_id = "";
+    currentState.device.connected = false;
+    invalidateCallbacks[0]();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(
+      doc.findByTestId("micro-connection-status").textContent.includes("未选择小键盘所在电脑"),
+      true,
+      "State 1 (!machine_id) must display localized no-computer-selected subtitle"
+    );
+    assert.equal(
+      doc.findByTestId("micro-reconnect").disabled,
+      true,
+      "State 1 (!machine_id) must disable reconnect button"
+    );
+    assert.ok(
+      doc.findByTestId("micro-notice-bar")?.textContent.includes("配置"),
+      "State 1 (!machine_id) must show setup guidance notice banner"
+    );
+
+    currentState.machine_id = "mac-studio";
+    currentState.device = {
+      ...currentState.device,
+      connected: false,
+      needs_input_monitoring: true,
+      privacy_program_name: "Persona Link",
+      last_error: "macOS Input Monitoring permission required",
+    };
+    invalidateCallbacks[0]();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(
+      doc.findByTestId("micro-reconnect").disabled,
+      false,
+      "Reconnect button must re-enable once machine_id is configured"
+    );
+    const privacyNotice = doc.findByTestId("micro-notice-bar");
+    assert.ok(
+      privacyNotice && privacyNotice.textContent.includes("Persona Link"),
+      "State 2 (needs_input_monitoring) must name privacy_program_name in notice banner"
+    );
+    const openPrivBtn = doc.findByTestId("micro-open-privacy");
+    assert.ok(openPrivBtn, "State 2 must render [data-testid='micro-open-privacy'] action button");
+    assert.equal(openPrivBtn.textContent.trim(), "打开授权设置");
+    const countBeforeOpenPriv = invokedActions.length;
+    dispatchClick(openPrivBtn);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(invokedActions.length, countBeforeOpenPriv + 1);
+    assert.deepEqual(invokedActions.at(-1), {
+      name: "open_privacy_settings",
+      params: {},
+    });
+
+    // Confirm EVERY SINGLE ONE of the 16 allowed ui.action RPCs was exercised via synchronous click!
     assert.equal(gestureRejections, 0, "zero single-use gesture rejections across entire workbench session");
     const seenActionNames = [...new Set(invokedActions.map((x) => x.name))].sort();
     assert.deepEqual(
       seenActionNames,
-      EXPECTED_15_RPC_ACTIONS,
-      "all 15 ui.action RPCs must pass the strict clickEventPhase > 0 gate and Go payload validator"
+      EXPECTED_16_RPC_ACTIONS,
+      "all 16 ui.action RPCs must pass the strict clickEventPhase > 0 gate and Go payload validator"
     );
   } finally {
     runtime?.dispose();
@@ -1461,5 +1517,100 @@ test("[P0-NEW-1] single-use click gesture harness & Go assign_slot clear_all val
     { clear_all: true, extra_unknown: 1 },
   ]) {
     assert.throws(() => assertValidGoActionPayload("assign_slot", invalidPayload));
+  }
+
+  // Go DisallowUnknownFields validator checks for open_privacy_settings
+  assert.doesNotThrow(() => assertValidGoActionPayload("open_privacy_settings", {}));
+  assert.throws(() => assertValidGoActionPayload("open_privacy_settings", { extra: 1 }));
+});
+
+test("trilingual first-setup (!machine_id) and macOS Input Monitoring privacy UX states", async () => {
+  const cases = [
+    ["zh-Hans", "未选择小键盘所在电脑", "打开授权设置"],
+    ["en", "No computer selected", "Open Privacy Settings"],
+    ["ja", "パソコン未選択", "プライバシー設定を開く"],
+  ];
+
+  for (const [locale, wantNoMachineText, wantBtnLabel] of cases) {
+    const { doc, dispatchClick, consumeClickGesture } = createMiniDom();
+    let currentState = makeFixtureState({
+      locale,
+      machine_id: "   ",
+      device: { connected: false, transport: "unknown" },
+    });
+    const calls = [];
+    let rejections = 0;
+
+    const fakeWin = {
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (id) => clearTimeout(id),
+      addEventListener() {},
+      removeEventListener() {},
+      persona: {
+        theme: { dark: true, vars: {} },
+        events: { subscribe: () => () => {} },
+        data: {
+          query: () => Promise.resolve({ data: structuredClone(currentState) }),
+        },
+        actions: {
+          invoke(name, params) {
+            try {
+              consumeClickGesture();
+            } catch (err) {
+              rejections += 1;
+              throw err;
+            }
+            assertValidGoActionPayload(name, params);
+            calls.push({ name, params });
+            return Promise.resolve({ data: { supported: true, settings_opened: true }, toast: "" });
+          },
+        },
+      },
+    };
+
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    globalThis.window = fakeWin;
+    globalThis.document = doc;
+    let rt;
+    try {
+      rt = bootWorkbench();
+      await rt.initialLoad;
+
+      assert.equal(doc.findByTestId("micro-connection-status").textContent, wantNoMachineText);
+      assert.equal(doc.findByTestId("micro-reconnect").disabled, true);
+      assert.equal(doc.findByTestId("micro-open-privacy"), null);
+      assert.ok(doc.findByTestId("micro-notice-bar"));
+      rt.dispose();
+
+      currentState = makeFixtureState({
+        locale,
+        machine_id: "mac-mini",
+        device: {
+          connected: false,
+          transport: "ble",
+          needs_input_monitoring: true,
+          privacy_program_name: "Persona Link",
+          last_error: "macOS Input Monitoring permission required",
+        },
+      });
+      rt = bootWorkbench();
+      await rt.initialLoad;
+
+      assert.equal(doc.findByTestId("micro-reconnect").disabled, false);
+      const notice = doc.findByTestId("micro-notice-bar");
+      assert.ok(notice && notice.textContent.includes("Persona Link"));
+      const btn = doc.findByTestId("micro-open-privacy");
+      assert.ok(btn);
+      assert.equal(btn.textContent, wantBtnLabel);
+      dispatchClick(btn);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(rejections, 0);
+      assert.deepEqual(calls, [{ name: "open_privacy_settings", params: {} }]);
+    } finally {
+      rt?.dispose();
+      globalThis.window = prevWin;
+      globalThis.document = prevDoc;
+    }
   }
 });
