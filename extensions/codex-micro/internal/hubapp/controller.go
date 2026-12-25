@@ -305,6 +305,11 @@ func (c *Controller) Store() *keymap.Store {
 //   - agent.needs_you
 //   - agent.finished
 func (c *Controller) HandleHubEvent(ctx context.Context, topic string, raw json.RawMessage) (any, error) {
+	switch topic {
+	case "agent.needs_you", "agent.finished", "agent.changed":
+	default:
+		return nil, ext.UnknownMethod("event." + topic)
+	}
 	var ev struct {
 		MachineID string `json:"machine_id"`
 		SessionID string `json:"session_id"`

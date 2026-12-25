@@ -3,6 +3,7 @@ package hubapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -673,5 +674,60 @@ func TestConfigurePreservesSavedLightsConfigAndNewDraftContextCancel(t *testing.
 	cmds := hub.takeBroadcasts()
 	if len(cmds) != 1 || cmds[0].Navigate == nil || cmds[0].Navigate.Path != "/persona" {
 		t.Fatalf("expected only immediate navigate(\"/persona\") after ctx cancel, got %+v", cmds)
+	}
+}
+
+func TestHandleHubEventUnknownTopicReturnsUnknownMethod(t *testing.T) {
+	ctx := context.Background()
+	b100 := 100
+	on := true
+	hub := &mockBroadcaster{}
+	ctrl, err := NewController(Options{
+		ExtensionID: "codex-micro",
+		Version:     "0.1.0",
+		DataDir:     t.TempDir(),
+		Locale:      "en",
+		Config: ManifestConfig{
+			Machines:      []string{"mac-studio"},
+			LightsEnabled: &on,
+			Brightness:    &b100,
+		},
+		Hub: hub,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	sendNodeEvent(t, ctrl, "mac-studio", nodehid.EventDeviceState, nodehid.DeviceStateSnapshot{
+		Connected:       true,
+		Transport:       "usb",
+		Product:         "Codex Micro",
+		FirmwareVersion: protocol.FirmwareOfficial063,
+	})
+	hub.mu.Lock()
+	hub.ledCalls = nil
+	hub.mu.Unlock()
+	ctrl.mu.Lock()
+	ctrl.lastSentEntries = nil
+	ctrl.mu.Unlock()
+
+	for _, topic := range []string{"nonexistent_method", "status"} {
+		res, err := ctrl.HandleHubEvent(ctx, topic, json.RawMessage(`{}`))
+		if res != nil {
+			t.Fatalf("HandleHubEvent(%q) result = %#v, want nil", topic, res)
+		}
+		var extErr *ext.Error
+		if !errors.As(err, &extErr) || extErr.Code != wire.ErrorCodeUnknownMethod {
+			t.Fatalf("HandleHubEvent(%q) err = %v, want *ext.Error with code %q", topic, err, wire.ErrorCodeUnknownMethod)
+		}
+		hub.mu.Lock()
+		ledCount := len(hub.ledCalls)
+		hub.mu.Unlock()
+		if ledCount != 0 {
+			t.Fatalf("HandleHubEvent(%q) triggered %d LED pushes, want 0", topic, ledCount)
+		}
+		if got := len(ctrl.pollTriggerCh); got != 0 {
+			t.Fatalf("HandleHubEvent(%q) queued %d poll triggers, want 0", topic, got)
+		}
 	}
 }
