@@ -17,6 +17,14 @@
       "license_file": "assets/LICENSE",
       "attribution": "Original geometric artwork drawn for Knowledge Base Read-Only."
     },
+    "codex-micro-original": {
+      "repository": "https://github.com/nwverse/persona",
+      "revision": "main",
+      "license": "MIT",
+      "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/LICENSE",
+      "license_file": "assets/LICENSE",
+      "attribution": "Original geometric keypad artwork drawn for Codex Micro Keypad."
+    },
     "archive": {
       "repository": "https://github.com/internetarchive/iaux",
       "revision": "751a9fff32b938a8ba27b6edf96226ceaab2682a",
@@ -1810,6 +1818,17 @@
       "height": 256,
       "trademark_owner": "None",
       "usage": "Original read-only knowledge base search icon for Knowledge Base Read-Only."
+    },
+    "codex-micro": {
+      "path": "assets/icon.svg",
+      "source_id": "codex-micro-original",
+      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/codex-micro/assets/icon.svg",
+      "sha256": "1b3885a40ebcdc36f26863de321bc3caaa3d14107e9949b688c54afebfc9cc1d",
+      "format": "svg",
+      "width": 256,
+      "height": 256,
+      "trademark_owner": "None",
+      "usage": "Original 4x4 keypad and rotary dial icon for Codex Micro Keypad."
     }
   }
 }
