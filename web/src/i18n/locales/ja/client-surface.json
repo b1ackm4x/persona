@@ -1,7 +1,4 @@
 {
-  "region_label": "操作プレビュー",
-  "close": "プレビューを閉じる",
-  "open": "開く",
   "status_needs_you": "対応待ち",
   "status_blocked": "ブロック中",
   "status_working": "実行中",

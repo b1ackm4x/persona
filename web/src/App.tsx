@@ -88,7 +88,6 @@ import { useExtensionPlace } from "./lib/extension-slots";
 import { AttentionSignals } from "./lib/attention-signals";
 import { clearDesktopIsland, DesktopIslandSignals } from "./lib/desktop-island";
 import { TextLookupHost } from "./views/shell/overlays/TextLookupHost";
-import { ClientSurfaceHost } from "./views/shell/overlays/ClientSurfaceHost";
 import { openStartPage } from "./lib/start-page";
 import { conversationRoute, spacePage } from "./lib/conversation-page";
 import { useTrackTitle } from "./lib/tracks-store";
@@ -1107,7 +1106,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       {/* the counts for the desktop app's island at the MacBook notch (#7669), only in a desktop app that has it */}
       {window.personaDesktop?.setIslandState && <DesktopIslandSignals />}
       <TextLookupHost />
-      <ClientSurfaceHost />
       <NodePrompt />
     </div>
   );

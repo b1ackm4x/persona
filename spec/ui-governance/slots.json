@@ -141,7 +141,7 @@
         "web/src/App.tsx": {
           "containers": ["App", "Shell", "SidePanelHost", "PhoneToasts", "ShortcutHelp"],
           "builders": ["SidebarPeek", "SplitStage", "Palette", "ToastLift", "NewAgent", "ShortcutHelpDialog"],
-          "bindings": ["Toasts", "SidebarRowHoverHost", "SidePanelHost", "IncomingCallHost", "ShortcutHelp", "NewWorktreeHost", "CloseAgentLauncher", "CloseSpaceHost", "ForwardHost", "WorktreeActionsHost", "TextLookupHost", "ClientSurfaceHost", "NodePrompt", "ShellLive", "SingleChatSplitDropDock", "BackgroundAiPage"]
+          "bindings": ["Toasts", "SidebarRowHoverHost", "SidePanelHost", "IncomingCallHost", "ShortcutHelp", "NewWorktreeHost", "CloseAgentLauncher", "CloseSpaceHost", "ForwardHost", "WorktreeActionsHost", "TextLookupHost", "NodePrompt", "ShellLive", "SingleChatSplitDropDock", "BackgroundAiPage"]
         },
         "web/src/views/shell/root-overlays.ts": {"builders": ["Views", "Globals"]},
         "web/src/core/ShellSlots.tsx": {"containers": ["ShellLive"]},
@@ -156,7 +156,6 @@
         "web/src/views/shell/chat/ForwardHost.tsx": {"containers": ["ForwardHost"]},
         "web/src/views/WorktreeActions.tsx": {"containers": ["WorktreeActionsHost"]},
         "web/src/views/shell/overlays/TextLookupHost.tsx": {"containers": ["TextLookupHost"]},
-        "web/src/views/shell/overlays/ClientSurfaceHost.tsx": {"containers": ["ClientSurfaceHost"], "bindings": ["ClientSurfacePreviewOverlay"]},
         "web/src/views/shell/overlays/NodePrompt.tsx": {"containers": ["NodePrompt"]}
       }
     },

@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { connectClientSurfaceBridge } from "./lib/client-surface-loader";
 import { whenFirstMessages } from "./lib/first-screen-gate";
 import { startLanguageSync } from "./lib/language-sync";
 import { startCompatGuard, startNewVersion } from "./lib/new-version";
@@ -9,6 +10,7 @@ import { toast } from "./ui/atoms";
 import { startWhatsNew } from "./views/settings/open-whats-new";
 
 const DEVICE_PREFS_FEATURE = "device_prefs_v1";
+const CLIENT_SURFACE_BRIDGE_FEATURE = "client_surface_bridge";
 
 // An open page switches to a new build or another tab's language when idle, or offers to reload.
 startNewVersion((reloadNow, held) => toast(held ?? t("app.new_version"), "info", { label: t("app.new_version_reload"), run: reloadNow, sticky: true }));
@@ -69,3 +71,12 @@ function offerDevicePrefs() {
 }
 onAppSocket(offerDevicePrefs);
 offerDevicePrefs();
+
+const supportsClientSurfaceBridge = () =>
+  getState().features.includes(CLIENT_SURFACE_BRIDGE_FEATURE) && !getState().readOnlySession;
+connectClientSurfaceBridge({
+  supports: supportsClientSurfaceBridge,
+  onHub: onHubEvent,
+  onFirstMessages: whenFirstMessages,
+  loadReceiver: () => import("./lib/client-surface-bridge").then((mod) => mod.receiveClientSurfaceCommand),
+});
