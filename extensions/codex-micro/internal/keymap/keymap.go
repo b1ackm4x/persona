@@ -863,6 +863,36 @@ func (s *Store) AssignSlot(slot int, machineID, sessionID, title string, pinned 
 	return nil
 }
 
+// ClearAllSlots atomically resets all 6 conversation slots to unbound.
+// If at least one slot was non-empty, it persists the cleared state and records
+// an atomic undo snapshot; if all slots are already empty, it is a no-op.
+func (s *Store) ClearAllSlots() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for i := range SlotCount {
+		sl := s.state.Slots[i]
+		if sl.MachineID != "" || sl.SessionID != "" || sl.Title != "" || sl.Pinned {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return nil
+	}
+	prev := s.state.clone()
+	for i := range SlotCount {
+		s.state.Slots[i] = SlotAssignment{Slot: i}
+	}
+	if err := s.persistLocked(); err != nil {
+		s.state = prev
+		return err
+	}
+	prevCopy := prev
+	s.undoSnapshot = &prevCopy
+	return nil
+}
+
 // StartCalibration begins the 6-key RGB LED verification and mapping flow at physical LED 0.
 func (s *Store) StartCalibration() CalibrationState {
 	s.mu.Lock()

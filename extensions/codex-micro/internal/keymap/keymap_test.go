@@ -248,3 +248,73 @@ func TestBindingsCountCapOnImportAndSave(t *testing.T) {
 		t.Fatalf("expected ErrTooManyBindings on 65-entry ImportJSON, got %v", err)
 	}
 }
+
+func TestClearAllSlotsAtomicPersistenceAndUndo(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(dir)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	// Mutate a key binding first so an undo snapshot exists; ClearAllSlots on already-empty
+	// slots must be a no-op and must not clobber the existing undo snapshot.
+	if changed, err := store.SaveBinding(protocol.KeyACT07, KeyBinding{
+		Tap: ActionSpec{Action: ActionNavCommands},
+	}); err != nil || !changed {
+		t.Fatalf("SaveBinding: changed=%v err=%v", changed, err)
+	}
+	if err := store.ClearAllSlots(); err != nil {
+		t.Fatalf("ClearAllSlots on empty slots: %v", err)
+	}
+	if restored, err := store.Undo(); err != nil || restored.Bindings[protocol.KeyACT07].Tap.Action != ActionNavPersona {
+		t.Fatalf("no-op ClearAllSlots clobbered undo snapshot: restored=%+v err=%v", restored, err)
+	}
+
+	// Pin 3 distinct slots.
+	if err := store.AssignSlot(0, "mac-studio", "sess-1", "Slot One", true); err != nil {
+		t.Fatalf("AssignSlot(0): %v", err)
+	}
+	if err := store.AssignSlot(2, "mac-studio", "sess-3", "Slot Three", true); err != nil {
+		t.Fatalf("AssignSlot(2): %v", err)
+	}
+	if err := store.AssignSlot(5, "linux-box", "sess-6", "Slot Six", true); err != nil {
+		t.Fatalf("AssignSlot(5): %v", err)
+	}
+
+	// Atomically clear all slots.
+	if err := store.ClearAllSlots(); err != nil {
+		t.Fatalf("ClearAllSlots: %v", err)
+	}
+	st, canUndo, _ := store.Snapshot()
+	if !canUndo {
+		t.Fatal("expected canUndo=true after ClearAllSlots cleared pinned slots")
+	}
+	for i := range SlotCount {
+		if st.Slots[i] != (SlotAssignment{Slot: i}) {
+			t.Fatalf("expected slot %d cleared, got %+v", i, st.Slots[i])
+		}
+	}
+
+	// Verify cleared state persisted to disk.
+	reopened, err := OpenStore(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	reopenedSt, _, _ := reopened.Snapshot()
+	for i := range SlotCount {
+		if reopenedSt.Slots[i] != (SlotAssignment{Slot: i}) {
+			t.Fatalf("expected persisted slot %d cleared, got %+v", i, reopenedSt.Slots[i])
+		}
+	}
+
+	// Undo restores all 3 previously pinned slots atomically.
+	undone, err := store.Undo()
+	if err != nil {
+		t.Fatalf("Undo after ClearAllSlots: %v", err)
+	}
+	if !undone.Slots[0].Pinned || undone.Slots[0].SessionID != "sess-1" ||
+		!undone.Slots[2].Pinned || undone.Slots[2].SessionID != "sess-3" ||
+		!undone.Slots[5].Pinned || undone.Slots[5].SessionID != "sess-6" {
+		t.Fatalf("Undo failed to restore cleared slots: %+v", undone.Slots)
+	}
+}

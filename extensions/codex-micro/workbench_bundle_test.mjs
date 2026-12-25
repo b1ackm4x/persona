@@ -170,10 +170,25 @@ function assertValidGoActionPayload(name, params) {
       }
       break;
     case "assign_slot":
-      allowOnly(["slot", "machine_id", "session_id", "title", "pinned"]);
-      assert.ok(Number.isInteger(params.slot) && params.slot >= 0 && params.slot < 6);
-      assert.equal(typeof params.machine_id, "string");
-      assert.equal(typeof params.session_id, "string");
+      allowOnly(["slot", "machine_id", "session_id", "title", "pinned", "clear_all"]);
+      if (params.clear_all !== undefined) {
+        assert.equal(typeof params.clear_all, "boolean", "assign_slot clear_all must be a boolean");
+      }
+      if (params.clear_all === true) {
+        assert.equal(
+          params.slot === undefined &&
+            params.machine_id === undefined &&
+            params.session_id === undefined &&
+            params.title === undefined &&
+            params.pinned === undefined,
+          true,
+          "clear_all cannot be combined with single-slot parameters"
+        );
+      } else {
+        assert.ok(Number.isInteger(params.slot) && params.slot >= 0 && params.slot < 6);
+        assert.equal(typeof params.machine_id, "string");
+        assert.equal(typeof params.session_id, "string");
+      }
       break;
     case "advance_calibration":
       allowOnly(["logical_slot"]);
@@ -222,6 +237,14 @@ function assertValidGoActionPayload(name, params) {
 function createMiniDom() {
   let activeClickPhase = 0;
   let activeClickedNode = null;
+  let clickGestureAvailable = false;
+
+  function consumeClickGesture() {
+    if (activeClickPhase <= 0 || !clickGestureAvailable) {
+      throw new Error("User gesture required");
+    }
+    clickGestureAvailable = false;
+  }
 
   class MiniNode {
     constructor(tagName, ownerDocument) {
@@ -490,6 +513,7 @@ function createMiniDom() {
     assert.equal(node.isConnected, true, "click target must be connected to document");
     activeClickPhase = 2;
     activeClickedNode = node;
+    clickGestureAvailable = true;
     try {
       let cur = node;
       while (cur) {
@@ -501,14 +525,17 @@ function createMiniDom() {
     } finally {
       activeClickPhase = 0;
       activeClickedNode = null;
+      clickGestureAvailable = false;
     }
   }
 
   return {
     doc,
     dispatchClick,
+    consumeClickGesture,
     getClickPhase: () => activeClickPhase,
     getClickedNode: () => activeClickedNode,
+    isClickGestureAvailable: () => clickGestureAvailable,
   };
 }
 
@@ -857,30 +884,48 @@ test("[P0-1] bridge.js invokes persona.actions.invoke SYNCHRONOUSLY before micro
 });
 
 test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15 RPCs & focus/calibration guards", async () => {
-  const { doc, dispatchClick, getClickPhase, getClickedNode } = createMiniDom();
+  const { doc, dispatchClick, consumeClickGesture, getClickedNode } = createMiniDom();
   let currentState = makeFixtureState();
   const invokedActions = [];
   const invalidateCallbacks = [];
   let deferredCalResolve = null;
+  let gestureRejections = 0;
 
   const winListeners = new Map();
+  const normalizeCapture = (opts) => (typeof opts === "object" && opts !== null ? Boolean(opts.capture) : Boolean(opts));
   const fakeWin = {
-    addEventListener(type, fn) {
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    addEventListener(type, fn, opts) {
       if (!winListeners.has(type)) winListeners.set(type, []);
-      winListeners.get(type).push(fn);
+      winListeners.get(type).push({ fn, capture: normalizeCapture(opts) });
     },
-    removeEventListener(type, fn) {
+    removeEventListener(type, fn, opts) {
       const arr = winListeners.get(type) || [];
-      const idx = arr.indexOf(fn);
+      const cap = normalizeCapture(opts);
+      const idx = arr.findIndex((entry) => entry.fn === fn && entry.capture === cap);
       if (idx >= 0) arr.splice(idx, 1);
     },
     dispatchWin(type, ev = {}) {
-      for (const fn of [...(winListeners.get(type) || [])]) fn(ev);
+      for (const entry of [...(winListeners.get(type) || [])]) entry.fn(ev);
+    },
+    countListeners() {
+      let total = 0;
+      for (const arr of winListeners.values()) total += arr.length;
+      return total;
     },
     persona: {
       theme: { dark: true, vars: { "--p-canvas": "#101012" } },
       clipboard: {
-        copy: () => Promise.resolve(),
+        copy() {
+          try {
+            consumeClickGesture();
+          } catch (err) {
+            gestureRejections += 1;
+            throw err;
+          }
+          return Promise.resolve();
+        },
       },
       events: {
         subscribe(topic, fn) {
@@ -896,10 +941,14 @@ test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15
       },
       actions: {
         invoke(name, params) {
-          // [P0-1] STRICT HOST GESTURE GATE: must execute inside synchronous "click" phase
-          // BEFORE app.js detaches or disables the clicked button!
-          if (getClickPhase() <= 0) {
-            throw new Error("User gesture required");
+          // [P0-1 & P0-NEW-1] STRICT SINGLE-USE HOST GESTURE GATE:
+          // Must execute inside synchronous "click" phase AND consume the single-use token
+          // on the FIRST call; any 2nd call within the same click throws "User gesture required"!
+          try {
+            consumeClickGesture();
+          } catch (err) {
+            gestureRejections += 1;
+            throw err;
           }
           const clicked = getClickedNode();
           assert.ok(clicked && clicked.isConnected, `clicked node detached before ${name} invoke!`);
@@ -963,13 +1012,54 @@ test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15
     dispatchClick(dailyRow);
     await new Promise((r) => setTimeout(r, 5));
 
-    // Unbind & Clear all bindings via synchronous click
+    // Unbind single slot & [P0-NEW-1] Clear all bindings with >= 3 pinned slots in ONE single-use click gesture!
     dispatchClick(doc.findByTestId("micro-slot-clear-0"));
     await new Promise((r) => setTimeout(r, 5));
-    dispatchClick(doc.findByTestId("micro-clear-all"));
-    await new Promise((r) => setTimeout(r, 5));
 
-    // [P1-1] Focus inside search <input> defers background ui.invalidate until blur!
+    currentState.slots[0] = {
+      ...currentState.slots[0],
+      machine_id: "mac-studio",
+      session_id: "sess-main",
+      title: "挖洞",
+      pinned: true,
+      status: "working",
+    };
+    currentState.slots[1] = {
+      ...currentState.slots[1],
+      machine_id: "mac-studio",
+      session_id: "sess-daily",
+      title: "每日更新构建",
+      pinned: true,
+      status: "unread",
+    };
+    currentState.slots[3] = {
+      ...currentState.slots[3],
+      machine_id: "mac-studio",
+      session_id: "sess-agent",
+      title: "修复手势门禁",
+      pinned: true,
+      status: "needs_you",
+    };
+    invalidateCallbacks[0]();
+    await new Promise((r) => setTimeout(r, 70));
+
+    const actionsBeforeClearAll = invokedActions.length;
+    dispatchClick(doc.findByTestId("micro-clear-all"));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(gestureRejections, 0, "[P0-NEW-1] Clear All with >= 2 pinned slots must cause zero gesture rejections");
+    assert.equal(
+      invokedActions.length - actionsBeforeClearAll,
+      1,
+      "[P0-NEW-1] Clear All must invoke assign_slot exactly once regardless of how many slots are pinned"
+    );
+    assert.deepEqual(invokedActions.at(-1), {
+      name: "assign_slot",
+      params: { clear_all: true },
+    });
+
+    // [P1-1 & P1-NEW-1] Focus inside search <input> defers background ui.invalidate,
+    // AND clicking a conversation row button (pointerdown -> blur -> pointerup -> click)
+    // does NOT detach the target button before click, then flushes pendingSnapshot on macrotask!
     const searchInput = doc.findByTestId("micro-conv-search");
     searchInput.focus();
     searchInput.value = "手势";
@@ -982,9 +1072,66 @@ test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15
       searchInput,
       "search input DOM node must not be replaced while focused during background ui.invalidate"
     );
+    assert.equal(
+      doc.findByTestId("micro-preset-navigation").getAttribute("aria-pressed"),
+      "false",
+      "background snapshot must remain buffered while search input is focused"
+    );
+
+    const agentRowBeforeBlur = doc.findByTestId("micro-conv-option-sess-agent");
+    assert.ok(agentRowBeforeBlur);
+    const actionsBeforeRowClick = invokedActions.length;
+    fakeWin.dispatchWin("pointerdown", { target: agentRowBeforeBlur });
     searchInput.blur();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.notEqual(doc.findByTestId("micro-conv-search"), searchInput, "pendingSnapshot must flush cleanly on blur");
+    fakeWin.dispatchWin("pointerup", { target: agentRowBeforeBlur });
+    assert.equal(
+      agentRowBeforeBlur.isConnected,
+      true,
+      "[P1-NEW-1] target button must remain connected through pointerdown -> blur -> pointerup before click"
+    );
+    dispatchClick(agentRowBeforeBlur);
+    assert.equal(
+      invokedActions.length,
+      actionsBeforeRowClick + 1,
+      "[P1-NEW-1] first click on conversation row after blurring search input must fire assign_slot immediately"
+    );
+    assert.deepEqual(invokedActions.at(-1), {
+      name: "assign_slot",
+      params: {
+        slot: 0,
+        machine_id: "mac-studio",
+        session_id: "sess-agent",
+        title: "修复手势门禁",
+        pinned: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      doc.findByTestId("micro-preset-navigation").getAttribute("aria-pressed"),
+      "true",
+      "[P1-NEW-1] buffered snapshot must flush cleanly after macrotask timer ticks"
+    );
+
+    // Also verify pure non-RPC button click from focused search input (zero force refresh, pure macrotask flush)
+    const searchInput2 = doc.findByTestId("micro-conv-search");
+    searchInput2.focus();
+    currentState.active_preset = "conversations";
+    invalidateCallbacks[0]();
+    await new Promise((r) => setTimeout(r, 70));
+    const key2Btn = doc.findByTestId("micro-key-AG01");
+    fakeWin.dispatchWin("pointerdown", { target: key2Btn });
+    searchInput2.blur();
+    fakeWin.dispatchWin("pointerup", { target: key2Btn });
+    assert.equal(key2Btn.isConnected, true, "[P1-NEW-1] keycap button must stay connected before click");
+    dispatchClick(key2Btn);
+    assert.equal(doc.findByTestId("micro-key-inspector").dataset.inspectorKey, "AG01");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      doc.findByTestId("micro-preset-conversations").getAttribute("aria-pressed"),
+      "true",
+      "[P1-NEW-1] pendingSnapshot must flush on macrotask after non-RPC click"
+    );
+    dispatchClick(doc.findByTestId("micro-key-AG00"));
 
     // Expand key gestures disclosure on AG00
     dispatchClick(doc.findByTestId("micro-gestures-toggle"));
@@ -1046,12 +1193,36 @@ test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15
     await new Promise((r) => setTimeout(r, 220));
     assert.equal(invokedActions.length, countBeforeSliderInput, "range input must never debounce-fire RPC");
 
-    // Fire background invalidate mid-drag -> slider node must stay intact!
+    // Fire background invalidate mid-drag -> slider node must stay intact, AND pointerup -> click
+    // on the slider must NOT tear down the slider before its synchronous click commit fires!
+    currentState.active_preset = "navigation";
     invalidateCallbacks[0]();
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(doc.findByTestId("micro-brightness-slider"), slider, "slider must not rebuild while dragging");
-    fakeWin.dispatchWin("pointerup");
-    await new Promise((r) => setTimeout(r, 10));
+    fakeWin.dispatchWin("pointerup", { target: slider });
+    slider.dispatch("pointerup");
+    assert.equal(
+      slider.isConnected,
+      true,
+      "[P1-NEW-1] slider must stay connected across pointerup so its native click commit is not swallowed"
+    );
+    dispatchClick(slider);
+    assert.deepEqual(invokedActions.at(-1), {
+      name: "set_lights_config",
+      params: { brightness: 55 },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(doc.findByTestId("micro-preset-navigation").getAttribute("aria-pressed"), "true");
+
+    // Window blur while pointer is down must reset isPointerDown and flush pendingSnapshot cleanly
+    fakeWin.dispatchWin("pointerdown");
+    currentState.active_preset = "conversations";
+    invalidateCallbacks[0]();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(doc.findByTestId("micro-preset-conversations").getAttribute("aria-pressed"), "false");
+    fakeWin.dispatchWin("blur");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(doc.findByTestId("micro-preset-conversations").getAttribute("aria-pressed"), "true");
 
     // Re-adjust slider to 65% and commit via inline "应用" button click!
     const slider2 = doc.findByTestId("micro-brightness-slider");
@@ -1155,6 +1326,7 @@ test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15
     await new Promise((r) => setTimeout(r, 10));
 
     // Confirm EVERY SINGLE ONE of the 15 allowed ui.action RPCs was exercised via synchronous click!
+    assert.equal(gestureRejections, 0, "zero single-use gesture rejections across entire workbench session");
     const seenActionNames = [...new Set(invokedActions.map((x) => x.name))].sort();
     assert.deepEqual(
       seenActionNames,
@@ -1163,6 +1335,7 @@ test("[P0-1/P0-2/P1-1/P1-2/P2-2] end-to-end DOM click-gesture gate across all 15
     );
   } finally {
     runtime?.dispose();
+    assert.equal(fakeWin.countListeners(), 0, "dispose() must remove every window listener with matching capture flags");
     globalThis.window = prevWin;
     globalThis.document = prevDoc;
     if (prevNavDesc) {
@@ -1245,4 +1418,48 @@ test("Voice key 2U span rule and save_binding payload normalization", () => {
       hold: { action: "slot.open", slot: 4 },
     },
   });
+});
+
+test("[P0-NEW-1] single-use click gesture harness & Go assign_slot clear_all validator reject multi-RPC and mixed payloads", () => {
+  const { doc, dispatchClick, consumeClickGesture } = createMiniDom();
+  const doubleCallBtn = doc.createElement("button");
+  doc.body.appendChild(doubleCallBtn);
+
+  let firstSucceeded = false;
+  let secondError = null;
+  doubleCallBtn.addEventListener("click", () => {
+    consumeClickGesture();
+    firstSucceeded = true;
+    try {
+      consumeClickGesture();
+    } catch (err) {
+      secondError = err;
+    }
+  });
+  dispatchClick(doubleCallBtn);
+  assert.equal(firstSucceeded, true);
+  assert.ok(secondError && secondError.message === "User gesture required");
+
+  // Go DisallowUnknownFields & mutual-exclusion validator checks for assign_slot
+  assert.doesNotThrow(() => assertValidGoActionPayload("assign_slot", { clear_all: true }));
+  assert.doesNotThrow(() =>
+    assertValidGoActionPayload("assign_slot", {
+      slot: 0,
+      machine_id: "mac-studio",
+      session_id: "sess-1",
+      title: "Demo",
+      pinned: true,
+    })
+  );
+  for (const invalidPayload of [
+    { clear_all: true, slot: 1 },
+    { clear_all: true, slot: 0 },
+    { clear_all: true, machine_id: "mac-studio" },
+    { clear_all: true, session_id: "sess-1" },
+    { clear_all: true, title: "Demo" },
+    { clear_all: true, pinned: false },
+    { clear_all: true, extra_unknown: 1 },
+  ]) {
+    assert.throws(() => assertValidGoActionPayload("assign_slot", invalidPayload));
+  }
 });

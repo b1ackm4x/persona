@@ -3,6 +3,7 @@ package hid
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/codex-micro/internal/protocol"
@@ -115,4 +116,79 @@ func TestMockTransportLifecycle(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+}
+
+func TestMockTransportConcurrentPushFrameCloseAndReopenNoRace(t *testing.T) {
+	m := NewMockTransport(DeviceInfo{Product: "Project2077", Transport: TransportUSB})
+	var asyncWG sync.WaitGroup
+	m.SetOnWrite(func(frame [protocol.ReportBytes]byte) error {
+		asyncWG.Add(2)
+		go func() {
+			defer asyncWG.Done()
+			m.PushFrame(frame)
+		}()
+		go func() {
+			defer asyncWG.Done()
+			m.PushLine(`{"id":1,"result":true}`)
+		}()
+		return nil
+	})
+
+	var sample [protocol.ReportBytes]byte
+	sample[0] = protocol.Channel
+	sample[1] = 2
+
+	for round := range 24 {
+		if err := m.Open(context.Background()); err != nil {
+			t.Fatalf("round %d Open: %v", round, err)
+		}
+
+		// Intentionally omit an Events() consumer on even rounds so the 128-frame channel
+		// fills completely and writers block inside PushFrame until Close() unblocks done.
+		var readerWG sync.WaitGroup
+		if round%2 == 1 {
+			evCh := m.Events()
+			readerWG.Add(1)
+			go func() {
+				defer readerWG.Done()
+				for range evCh {
+				}
+			}()
+		}
+
+		var wg sync.WaitGroup
+		const pushWorkers = 8
+		for w := range pushWorkers {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for i := range 64 {
+					_ = m.WriteReport(sample)
+					m.PushFrame(sample)
+					if worker == 0 && i == 16 {
+						m.PushError(errors.New("simulated unplug"))
+					}
+				}
+			}(w)
+		}
+
+		// Concurrently trigger idempotent Close() from multiple goroutines while writers are active.
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := m.Close(); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			}()
+		}
+
+		wg.Wait()
+		readerWG.Wait()
+
+		if m.PushFrame(sample) {
+			t.Fatalf("round %d: expected PushFrame=false after Close", round)
+		}
+	}
+	asyncWG.Wait()
 }

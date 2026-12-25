@@ -380,22 +380,39 @@ func (c *Controller) DispatchUIAction(ctx context.Context, r *ext.UIRequest) (*w
 
 	case ActionAssignSlot:
 		var p struct {
-			Slot      int    `json:"slot"`
+			Slot      *int   `json:"slot"`
 			MachineID string `json:"machine_id"`
 			SessionID string `json:"session_id"`
 			Title     string `json:"title"`
 			Pinned    *bool  `json:"pinned"`
+			ClearAll  bool   `json:"clear_all"`
 		}
 		if err := decodeBundleParams(r.Params, &p); err != nil {
 			return nil, err
 		}
+		if p.ClearAll {
+			if p.Slot != nil || strings.TrimSpace(p.MachineID) != "" || strings.TrimSpace(p.SessionID) != "" || strings.TrimSpace(p.Title) != "" || p.Pinned != nil {
+				return nil, &ext.Error{Code: "invalid_params", Message: "clear_all cannot be combined with single-slot parameters"}
+			}
+			if err := c.store.ClearAllSlots(); err != nil {
+				return nil, mapKeymapErr(err)
+			}
+			c.syncAfterMutation(ctx)
+			return bundleResult(map[string]any{
+				"cleared_all": true,
+			}, "")
+		}
+		slot := 0
+		if p.Slot != nil {
+			slot = *p.Slot
+		}
 		pinned := p.MachineID != "" && (p.Pinned == nil || *p.Pinned)
-		if err := c.store.AssignSlot(p.Slot, p.MachineID, p.SessionID, p.Title, pinned); err != nil {
+		if err := c.store.AssignSlot(slot, p.MachineID, p.SessionID, p.Title, pinned); err != nil {
 			return nil, mapKeymapErr(err)
 		}
 		c.syncAfterMutation(ctx)
 		return bundleResult(map[string]any{
-			"slot":       p.Slot,
+			"slot":       slot,
 			"machine_id": strings.TrimSpace(p.MachineID),
 			"session_id": strings.TrimSpace(p.SessionID),
 			"pinned":     pinned,

@@ -148,8 +148,8 @@
           "files": [
             {
               "path": "app.js",
-              "sha256": "11d27204591830a9422257157ab9e5d9a764cb3d7e6ee6559f541ee324d75976",
-              "bytes": 95156
+              "sha256": "1abfeb07fd4b3dd6134df528465aea5ddfb1c5eaed0a2d5a68ab856142af95d2",
+              "bytes": 97168
             },
             {
               "path": "bridge.js",

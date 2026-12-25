@@ -190,6 +190,7 @@ const uiState = {
   snapshot: null,
   pendingSnapshot: null,
   isDraggingRange: false,
+  isPointerDown: false,
   selectedKey: "AG00",
   activeSection: "sec-device",
   deviceMenuOpen: false,
@@ -207,6 +208,8 @@ const uiState = {
 
 let toastHideTimer = null;
 let copyResetTimer = null;
+let pendingFlushTimer = null;
+let pointerReleaseTimer = null;
 let refreshCoord = null;
 
 function activeWin() {
@@ -295,8 +298,26 @@ function translateRpcError(err, fallbackKey = "errGeneric") {
   return translateErrorWithCatalog(err, i18n(), fallbackKey);
 }
 
+function scheduleMacrotask(fn) {
+  const win = activeWin();
+  if (win && typeof win.setTimeout === "function") {
+    return win.setTimeout(fn, 0);
+  }
+  return setTimeout(fn, 0);
+}
+
+function cancelMacrotask(timerId) {
+  if (timerId === null) return;
+  const win = activeWin();
+  if (win && typeof win.clearTimeout === "function") {
+    win.clearTimeout(timerId);
+    return;
+  }
+  clearTimeout(timerId);
+}
+
 function isUserInteractingWithFormControl() {
-  if (uiState.isDraggingRange) return true;
+  if (uiState.isDraggingRange || uiState.isPointerDown) return true;
   const doc = activeDoc();
   if (!doc) return false;
   const active = doc.activeElement;
@@ -315,10 +336,33 @@ function isUserInteractingWithFormControl() {
 
 function flushPendingSnapshotIfIdle() {
   if (!uiState.pendingSnapshot) return;
+  if (uiState.busyAction) return;
   if (isUserInteractingWithFormControl()) return;
   const next = uiState.pendingSnapshot;
   uiState.pendingSnapshot = null;
   applyIncomingState(next);
+}
+
+function scheduleDeferredFlush() {
+  if (pendingFlushTimer !== null) {
+    cancelMacrotask(pendingFlushTimer);
+  }
+  pendingFlushTimer = scheduleMacrotask(() => {
+    pendingFlushTimer = null;
+    flushPendingSnapshotIfIdle();
+  });
+}
+
+function scheduleInteractionRelease() {
+  if (pointerReleaseTimer !== null) {
+    cancelMacrotask(pointerReleaseTimer);
+  }
+  pointerReleaseTimer = scheduleMacrotask(() => {
+    pointerReleaseTimer = null;
+    uiState.isPointerDown = false;
+    uiState.isDraggingRange = false;
+    flushPendingSnapshotIfIdle();
+  });
 }
 
 function handleBackgroundSnapshot(snapshot) {
@@ -470,6 +514,9 @@ async function runMutation(
   } finally {
     uiState.busyAction = "";
     renderAll();
+    if (uiState.pendingSnapshot) {
+      scheduleDeferredFlush();
+    }
   }
 }
 
@@ -613,35 +660,10 @@ function handleAssignSlot(slotIdx, sessionOrNull) {
   });
 }
 
-async function handleClearAllBindings() {
+function handleClearAllBindings() {
   const slots = Array.isArray(uiState.snapshot?.slots) ? uiState.snapshot.slots : [];
-  const pinnedIndices = [];
-  for (let i = 0; i < 6; i += 1) {
-    if (slots[i]?.pinned) pinnedIndices.push(i);
-  }
-  if (pinnedIndices.length === 0) return { ok: false };
-  const win = activeWin();
-  const actionPromises = pinnedIndices.map((slotIdx) =>
-    invokeAction(
-      "assign_slot",
-      { slot: slotIdx, machine_id: "", session_id: "", title: "", pinned: false },
-      win
-    )
-  );
-  uiState.busyAction = "assign_slot";
-  renderAll();
-  try {
-    await Promise.all(actionPromises);
-    await refreshWorkbench({ force: true });
-    showToast(i18n().toastSlotsCleared, false);
-    return { ok: true };
-  } catch (err) {
-    showToast(translateRpcError(err), true);
-    return { ok: false, err };
-  } finally {
-    uiState.busyAction = "";
-    renderAll();
-  }
+  if (!slots.some((sl) => Boolean(sl?.pinned))) return Promise.resolve({ ok: false });
+  return runMutation("assign_slot", { clear_all: true }, { successToastKey: "toastSlotsCleared" });
 }
 
 function handleSetSlotMode(slotIdx, mode) {
@@ -689,6 +711,9 @@ async function handleTestKeyLight(slotIdx) {
   } finally {
     uiState.busyAction = "";
     renderAll();
+    if (uiState.pendingSnapshot) {
+      scheduleDeferredFlush();
+    }
   }
 }
 
@@ -1550,7 +1575,7 @@ function populateConversationList(clistNode, snap, slotIdx, s) {
 
 function buildGestureActionSelect(spec, snap, s, defaultSlot, onUpdate) {
   const select = el("select", "micro-select");
-  select.addEventListener("blur", flushPendingSnapshotIfIdle);
+  select.addEventListener("blur", scheduleDeferredFlush);
 
   const emptyOpt = el("option", "", s.actionUnboundOption);
   emptyOpt.value = "";
@@ -1643,7 +1668,7 @@ function buildGesturePickerRows(snap, keyCode, s) {
       subRow.appendChild(el("span", "micro-subpick-lb", s.pickerTargetSettingsLabel));
       const targetSelect = el("select", "micro-select");
       targetSelect.dataset.subpicker = "settings-target";
-      targetSelect.addEventListener("blur", flushPendingSnapshotIfIdle);
+      targetSelect.addEventListener("blur", scheduleDeferredFlush);
       for (const targetId of settingsTargets) {
         const opt = el("option", "", s.settingsTargets[targetId] || targetId);
         opt.value = targetId;
@@ -1666,7 +1691,7 @@ function buildGesturePickerRows(snap, keyCode, s) {
       subRow.appendChild(el("span", "micro-subpick-lb", s.pickerTargetSlotLabel));
       const slotSelect = el("select", "micro-select");
       slotSelect.dataset.subpicker = "slot-index";
-      slotSelect.addEventListener("blur", flushPendingSnapshotIfIdle);
+      slotSelect.addEventListener("blur", scheduleDeferredFlush);
       for (let idx = 0; idx < 6; idx += 1) {
         const opt = el("option", "", s.slotTitle(idx + 1));
         opt.value = String(idx);
@@ -1868,7 +1893,7 @@ function buildConversationInspector(snap, slotIdx, s) {
     uiState.convSearch = searchInput.value;
     populateConversationList(clist, uiState.snapshot || snap, slotIdx, i18n());
   });
-  searchInput.addEventListener("blur", flushPendingSnapshotIfIdle);
+  searchInput.addEventListener("blur", scheduleDeferredFlush);
   searchWrap.appendChild(searchInput);
   body.appendChild(searchWrap);
   body.appendChild(clist);
@@ -2328,12 +2353,15 @@ function buildLightingSection(snap, s) {
   applyBtn.hidden = !(uiState.brightnessDraft !== null && uiState.brightnessDraft !== savedBrightness);
 
   range.addEventListener("pointerdown", () => {
+    if (pointerReleaseTimer !== null) {
+      cancelMacrotask(pointerReleaseTimer);
+      pointerReleaseTimer = null;
+    }
     uiState.isDraggingRange = true;
   });
   const endRangeDrag = () => {
     if (uiState.isDraggingRange) {
-      uiState.isDraggingRange = false;
-      flushPendingSnapshotIfIdle();
+      scheduleInteractionRelease();
     }
   };
   range.addEventListener("pointerup", endRangeDrag);
@@ -2679,12 +2707,22 @@ export function bootWorkbench() {
   const win = activeWin();
   const doc = activeDoc();
 
+  if (pendingFlushTimer !== null) {
+    cancelMacrotask(pendingFlushTimer);
+    pendingFlushTimer = null;
+  }
+  if (pointerReleaseTimer !== null) {
+    cancelMacrotask(pointerReleaseTimer);
+    pointerReleaseTimer = null;
+  }
+
   // Reset ephemeral state on fresh boot
   uiState.loading = true;
   uiState.loadError = false;
   uiState.snapshot = null;
   uiState.pendingSnapshot = null;
   uiState.isDraggingRange = false;
+  uiState.isPointerDown = false;
   uiState.deviceMenuOpen = false;
   uiState.brightnessDraft = null;
   uiState.busyAction = "";
@@ -2732,21 +2770,40 @@ export function bootWorkbench() {
     }
   };
 
+  const onPointerDown = () => {
+    if (pointerReleaseTimer !== null) {
+      cancelMacrotask(pointerReleaseTimer);
+      pointerReleaseTimer = null;
+    }
+    uiState.isPointerDown = true;
+  };
+
   const onPointerEnd = () => {
-    if (uiState.isDraggingRange) {
-      uiState.isDraggingRange = false;
-      flushPendingSnapshotIfIdle();
+    if (uiState.isPointerDown || uiState.isDraggingRange) {
+      scheduleInteractionRelease();
     }
   };
 
+  const onWindowBlur = () => {
+    if (pointerReleaseTimer !== null) {
+      cancelMacrotask(pointerReleaseTimer);
+      pointerReleaseTimer = null;
+    }
+    uiState.isPointerDown = false;
+    uiState.isDraggingRange = false;
+    scheduleDeferredFlush();
+  };
+
   const onFocusOut = () => {
-    Promise.resolve().then(flushPendingSnapshotIfIdle);
+    scheduleDeferredFlush();
   };
 
   if (win && typeof win.addEventListener === "function") {
     win.addEventListener("keydown", onKeyDown);
-    win.addEventListener("pointerup", onPointerEnd);
-    win.addEventListener("pointercancel", onPointerEnd);
+    win.addEventListener("pointerdown", onPointerDown, true);
+    win.addEventListener("pointerup", onPointerEnd, true);
+    win.addEventListener("pointercancel", onPointerEnd, true);
+    win.addEventListener("blur", onWindowBlur);
   }
   if (doc && typeof doc.addEventListener === "function") {
     doc.addEventListener("click", onDocClick);
@@ -2762,14 +2819,24 @@ export function bootWorkbench() {
   return {
     initialLoad,
     dispose() {
-      if (toastHideTimer) {
+      if (toastHideTimer !== null) {
         clearTimeout(toastHideTimer);
         toastHideTimer = null;
       }
-      if (copyResetTimer) {
+      if (copyResetTimer !== null) {
         clearTimeout(copyResetTimer);
         copyResetTimer = null;
       }
+      if (pendingFlushTimer !== null) {
+        cancelMacrotask(pendingFlushTimer);
+        pendingFlushTimer = null;
+      }
+      if (pointerReleaseTimer !== null) {
+        cancelMacrotask(pointerReleaseTimer);
+        pointerReleaseTimer = null;
+      }
+      uiState.isPointerDown = false;
+      uiState.isDraggingRange = false;
       if (refreshCoord) {
         refreshCoord.dispose();
         refreshCoord = null;
@@ -2778,8 +2845,10 @@ export function bootWorkbench() {
       if (typeof unsubInv === "function") unsubInv();
       if (win && typeof win.removeEventListener === "function") {
         win.removeEventListener("keydown", onKeyDown);
-        win.removeEventListener("pointerup", onPointerEnd);
-        win.removeEventListener("pointercancel", onPointerEnd);
+        win.removeEventListener("pointerdown", onPointerDown, true);
+        win.removeEventListener("pointerup", onPointerEnd, true);
+        win.removeEventListener("pointercancel", onPointerEnd, true);
+        win.removeEventListener("blur", onWindowBlur);
       }
       if (doc && typeof doc.removeEventListener === "function") {
         doc.removeEventListener("click", onDocClick);

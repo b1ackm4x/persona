@@ -98,6 +98,7 @@ func NormalizeInputReport(raw []byte, reportID uint8) ([protocol.ReportBytes]byt
 
 // MockTransport is a deterministic in-memory Transport for unit and integration tests.
 type MockTransport struct {
+	sendMu   sync.RWMutex
 	mu       sync.Mutex
 	info     DeviceInfo
 	openErr  error
@@ -105,6 +106,7 @@ type MockTransport struct {
 	opened   bool
 	closed   bool
 	events   chan RawEvent
+	done     chan struct{}
 	written  [][protocol.ReportBytes]byte
 	onWrite  func(frame [protocol.ReportBytes]byte) error
 }
@@ -132,6 +134,7 @@ func NewMockTransport(info DeviceInfo) *MockTransport {
 	return &MockTransport{
 		info:   info,
 		events: make(chan RawEvent, 128),
+		done:   make(chan struct{}),
 	}
 }
 
@@ -170,6 +173,7 @@ func (m *MockTransport) Open(ctx context.Context) error {
 	}
 	if m.closed {
 		m.events = make(chan RawEvent, 128)
+		m.done = make(chan struct{})
 		m.closed = false
 	}
 	m.opened = true
@@ -179,12 +183,20 @@ func (m *MockTransport) Open(ctx context.Context) error {
 // Close closes the mock transport and its event stream idempotently.
 func (m *MockTransport) Close() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.closed {
-		m.closed = true
-		m.opened = false
-		close(m.events)
+	if m.closed {
+		m.mu.Unlock()
+		return nil
 	}
+	m.closed = true
+	m.opened = false
+	ev := m.events
+	done := m.done
+	close(done)
+	m.mu.Unlock()
+
+	m.sendMu.Lock()
+	close(ev)
+	m.sendMu.Unlock()
 	return nil
 }
 
@@ -225,15 +237,24 @@ func (m *MockTransport) Info() DeviceInfo {
 
 // PushFrame injects an incoming 63-byte HID report frame.
 func (m *MockTransport) PushFrame(frame [protocol.ReportBytes]byte) bool {
+	m.sendMu.RLock()
+	defer m.sendMu.RUnlock()
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return false
 	}
-	ch := m.events
+	ev := m.events
+	done := m.done
 	m.mu.Unlock()
-	ch <- RawEvent{Frame: frame, ReceivedAt: time.Now()}
-	return true
+
+	select {
+	case ev <- RawEvent{Frame: frame, ReceivedAt: time.Now()}:
+		return true
+	case <-done:
+		return false
+	}
 }
 
 // PushLine encodes a raw JSON-RPC line into 63-byte Channel 2 chunks and injects them.
@@ -252,14 +273,22 @@ func (m *MockTransport) PushLine(jsonLine string) {
 
 // PushError injects a transport read error (simulating physical unplug).
 func (m *MockTransport) PushError(err error) {
+	m.sendMu.RLock()
+	defer m.sendMu.RUnlock()
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return
 	}
-	ch := m.events
+	ev := m.events
+	done := m.done
 	m.mu.Unlock()
-	ch <- RawEvent{Err: err, ReceivedAt: time.Now()}
+
+	select {
+	case ev <- RawEvent{Err: err, ReceivedAt: time.Now()}:
+	case <-done:
+	}
 }
 
 // WrittenReports returns a copy of all frames written so far.
