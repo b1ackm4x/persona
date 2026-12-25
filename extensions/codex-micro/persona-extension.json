@@ -120,7 +120,69 @@
         "id": "codex-micro",
         "title": "Codex Micro",
         "placement": "nav_page",
-        "icon": "plug"
+        "icon": "plug",
+        "fallback_ui": "declarative",
+        "web_bundle": {
+          "tier": "privileged",
+          "entry": "index.html",
+          "allowed_queries": [
+            "workbench_state"
+          ],
+          "allowed_actions": [
+            "advance_calibration",
+            "apply_all_slot_mode",
+            "apply_preset",
+            "assign_slot",
+            "cancel_calibration",
+            "export_keymap",
+            "import_keymap",
+            "reconnect_device",
+            "retry_calibration_step",
+            "save_binding",
+            "set_lights_config",
+            "set_slot_mode",
+            "start_calibration",
+            "test_led",
+            "undo_keymap"
+          ],
+          "files": [
+            {
+              "path": "app.js",
+              "sha256": "becf169199da774336756921691999c5c033a9ee4b275ab98bd9407accbb0999",
+              "bytes": 61118
+            },
+            {
+              "path": "bridge.js",
+              "sha256": "b676af690913cab11a1e78f3dc3452829fdc3e8a5d162fd10a0430865c6d08ee",
+              "bytes": 8728
+            },
+            {
+              "path": "i18n.js",
+              "sha256": "8b361b882f9ab5920b2d8f89de80517d9cd0a692c1161e2ff47ff9d7179e3268",
+              "bytes": 46369
+            },
+            {
+              "path": "icons.js",
+              "sha256": "d33c0b1e0140ae00f65b60f4bb74a13d37b541bb0a0b6e278e7993b7c7da36c6",
+              "bytes": 5262
+            },
+            {
+              "path": "index.html",
+              "sha256": "99db38287a37f198d220f0f30bf578240c4c99979dc408208a4095957de1f15f",
+              "bytes": 524
+            },
+            {
+              "path": "styles.css",
+              "sha256": "3f55191c7e0065a90bb90e2778b497e9e26ee010be5fbeb3639caa48eb3afb4b",
+              "bytes": 32136
+            }
+          ]
+        }
+      },
+      {
+        "id": "declarative",
+        "title": "Codex Micro",
+        "placement": "extension_page"
       }
     ]
   }
