@@ -811,6 +811,36 @@ describe("startClientSurfaceBridge runtime guards", () => {
     h.stop();
     expect(h.listenerCount).toBe(0);
   });
+
+  it("safely handles preview.dismiss when only showPreview is provided without dismissPreview", () => {
+    const seen: ClientSurfacePreview[] = [];
+    const receiver = createClientSurfaceCommandReceiver({
+      doc: { visibilityState: "visible", hasFocus: () => true },
+      isTemporarySession: () => false,
+      isReadOnlySession: () => false,
+      showPreview: (preview) => {
+        seen.push(preview);
+      },
+    });
+    expect(
+      receiver.receive({
+        type: "client_surface_command",
+        version: 1,
+        kind: "preview.show",
+        preview: { title: "Solo show" },
+      }),
+    ).toBe(true);
+    expect(seen).toHaveLength(1);
+    let dismissed = false;
+    expect(() => {
+      dismissed = receiver.receive({
+        type: "client_surface_command",
+        version: 1,
+        kind: "preview.dismiss",
+      });
+    }).not.toThrow();
+    expect(dismissed).toBe(true);
+  });
 });
 
 describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
@@ -836,7 +866,7 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
       readOnlySession: false,
     };
     const hubListeners = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
-    let firstMessagesRun: (() => void) | null = null;
+    const firstMessages: { run: (() => void) | null } = { run: null };
     const receivedPaths: string[] = [];
     const receiver = createClientSurfaceCommandReceiver({
       doc: { visibilityState: "visible", hasFocus: () => true },
@@ -849,7 +879,9 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
     });
 
     let loadAttempts = 0;
-    let pendingResolve: ((fn: ClientSurfaceCommandReceiver) => void) | null = null;
+    const pending: { resolve: ((fn: ClientSurfaceCommandReceiver) => void) | null } = {
+      resolve: null,
+    };
     let failNextLoad = false;
 
     const loadReceiver = vi.fn((): Promise<ClientSurfaceCommandReceiver> => {
@@ -859,7 +891,7 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
         return Promise.reject(new Error("Stale chunk hash"));
       }
       return new Promise<ClientSurfaceCommandReceiver>((resolve) => {
-        pendingResolve = resolve;
+        pending.resolve = resolve;
       });
     });
 
@@ -873,9 +905,9 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
         };
       },
       onFirstMessages: (run) => {
-        firstMessagesRun = run;
+        firstMessages.run = run;
         return () => {
-          firstMessagesRun = null;
+          firstMessages.run = null;
         };
       },
       loadReceiver,
@@ -888,7 +920,7 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
     };
 
     // 1. Feature absent: zero chunk fetches on first-messages gate or incoming frames.
-    firstMessagesRun?.();
+    firstMessages.run?.();
     emitHub({
       type: "client_surface_command",
       version: 1,
@@ -901,7 +933,7 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
     // 2. Feature present, but readOnlySession is true: still zero chunk fetches.
     state.features = [CLIENT_SURFACE_BRIDGE_FEATURE];
     state.readOnlySession = true;
-    firstMessagesRun?.();
+    firstMessages.run?.();
     emitHub({
       type: "client_surface_command",
       version: 1,
@@ -914,7 +946,7 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
     // 3. Enabled session, transient chunk failure on first warm-up: no unhandled rejection and cache resets to null.
     state.readOnlySession = false;
     failNextLoad = true;
-    firstMessagesRun?.();
+    firstMessages.run?.();
     expect(loadAttempts).toBe(1);
     await Promise.resolve();
     await Promise.resolve();
@@ -935,8 +967,8 @@ describe("connectClientSurfaceBridge lazy app-after-render wiring", () => {
       navigate: { path: "/persona/mac-studio/sess_11" },
     });
     await vi.waitFor(() => expect(loadAttempts).toBe(2));
-    expect(pendingResolve).not.toBeNull();
-    pendingResolve!((msg) => receiver.receive(msg));
+    expect(pending.resolve).not.toBeNull();
+    pending.resolve?.((msg) => receiver.receive(msg));
 
     await vi.waitFor(() =>
       expect(receivedPaths).toEqual([

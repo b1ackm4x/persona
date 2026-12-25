@@ -555,7 +555,7 @@ export function createClientSurfaceCommandReceiver(
   const activeManager = opts.currentManager ?? shownManager;
   const navigateTo = opts.navigateTo ?? ((path: string) => navigate(resolveClientSurfaceRoutePath(path)));
   const toastPresenter =
-    !opts.showPreview && !opts.dismissPreview && !opts.onPreview
+    !opts.onPreview && (!opts.showPreview || !opts.dismissPreview)
       ? createClientSurfaceToastPresenter({
           showToast: opts.showToast,
           dismissToast: opts.dismissToast,
