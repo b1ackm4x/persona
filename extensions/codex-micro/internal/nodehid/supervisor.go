@@ -405,8 +405,17 @@ func (s *Supervisor) testLED(ctx context.Context, p TestLEDParams) (LEDWriteResu
 }
 
 func (s *Supervisor) writeFrames(tr hid.Transport, frames [][protocol.ReportBytes]byte) error {
+	return s.writeFramesWithCtx(context.Background(), tr, frames)
+}
+
+func (s *Supervisor) writeFramesWithCtx(ctx context.Context, tr hid.Transport, frames [][protocol.ReportBytes]byte) error {
 	s.txMu.Lock()
 	defer s.txMu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	for _, f := range frames {
 		if err := tr.WriteReport(f); err != nil {
 			return err
@@ -436,6 +445,12 @@ func (s *Supervisor) writeLightsSync(ctx context.Context, entries [6]protocol.Li
 }
 
 func (s *Supervisor) writeLightsAttempt(ctx context.Context, entries [6]protocol.LightEntry) LEDWriteResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return LEDWriteResult{OK: false, ErrorCode: "canceled", Message: err.Error()}
+	}
 	s.mu.RLock()
 	tr := s.activeTrans
 	connected := s.state.Connected
@@ -457,7 +472,13 @@ func (s *Supervisor) writeLightsAttempt(ctx context.Context, entries [6]protocol
 	respCh := s.registerPending(reqID, protocol.MethodSetLights)
 	defer s.unregisterPending(reqID)
 
-	if writeErr := s.writeFrames(tr, frames); writeErr != nil {
+	if err := ctx.Err(); err != nil {
+		return LEDWriteResult{OK: false, ErrorCode: "canceled", Message: err.Error()}
+	}
+	if writeErr := s.writeFramesWithCtx(ctx, tr, frames); writeErr != nil {
+		if err := ctx.Err(); err != nil && errors.Is(writeErr, err) {
+			return LEDWriteResult{OK: false, ErrorCode: "canceled", Message: err.Error()}
+		}
 		s.recordLEDError(writeErr.Error())
 		// Underlying OS write failure indicates actual device removal/disconnect.
 		_ = tr.Close()

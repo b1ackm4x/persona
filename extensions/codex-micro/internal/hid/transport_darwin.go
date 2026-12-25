@@ -381,10 +381,10 @@ func (t *darwinTransport) Open(ctx context.Context) error {
 		}
 		return nil
 	case <-waitCtx.Done():
+		_ = t.Close()
 		t.mu.Lock()
 		openErr := t.openErr
 		t.mu.Unlock()
-		_ = t.Close()
 		if openErr != nil {
 			return openErr
 		}

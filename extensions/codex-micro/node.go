@@ -100,10 +100,10 @@ func newNodeProgramWithFactory(factory hid.Factory) (ext.Program, func() *nodehi
 					return hub.Notify(event, params)
 				},
 			})
+			s.Start(ctx)
 			mu.Lock()
 			sup = s
 			mu.Unlock()
-			s.Start(ctx)
 			return nil, nil
 		},
 		Namespaces: map[string]ext.Handler{
