@@ -1,9 +1,4 @@
 {
-  "status_needs_you": "対応待ち",
   "status_blocked": "ブロック中",
-  "status_working": "実行中",
-  "status_unread": "未読",
-  "status_idle": "待機中",
-  "status_unbound": "未割り当て",
-  "status_offline": "オフライン"
+  "status_unbound": "未割り当て"
 }

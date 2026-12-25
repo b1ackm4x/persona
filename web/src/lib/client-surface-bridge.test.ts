@@ -34,6 +34,7 @@ import {
 import { parse as parseRoute } from "./router";
 import { SUB } from "./settings-href";
 import { SHORTCUTS } from "./shortcuts";
+import { stateName } from "./state-labels";
 import * as storeModule from "./store";
 
 beforeAll(async () => {
@@ -400,7 +401,15 @@ describe("normalizeClientSurfacePreview and native toast presentation", () => {
     for (const status of ALLOWED_PREVIEW_STATUSES) {
       expect(normalizeClientSurfacePreview({ title: "Status check", status })?.status).toBe(status);
       expect(clientSurfacePreviewStatusLabel(status)).toMatch(/\S/);
+      expect(clientSurfacePreviewStatusLabel(status)).not.toContain(".");
     }
+    expect(clientSurfacePreviewStatusLabel("needs_you")).toBe(stateName("needs_you"));
+    expect(clientSurfacePreviewStatusLabel("working")).toBe(stateName("working"));
+    expect(clientSurfacePreviewStatusLabel("unread")).toBe(stateName("unread"));
+    expect(clientSurfacePreviewStatusLabel("idle")).toBe(stateName("idle"));
+    expect(clientSurfacePreviewStatusLabel("offline")).toBe(stateName("offline"));
+    expect(clientSurfacePreviewStatusLabel("blocked")).toBe("Blocked");
+    expect(clientSurfacePreviewStatusLabel("unbound")).toBe("Unassigned");
 
     expect(normalizeClientSurfacePreview({ title: "   \n\t  " })).toBeNull();
     expect(normalizeClientSurfacePreview(null)).toBeNull();

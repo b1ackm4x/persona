@@ -12,6 +12,7 @@ import { navigate } from "./router";
 import { SETTINGS_CATEGORY_GROUPS } from "./settings/compat-routes";
 import { SUB, type Tab } from "./settings-href";
 import { runShortcut } from "./shortcuts";
+import { stateName } from "./state-labels";
 import { getState } from "./store";
 import { focusWaitingCard } from "./waiting-card-focus";
 
@@ -412,23 +413,23 @@ export function normalizeClientSurfacePreview(raw: unknown, seq = 1): ClientSurf
   };
 }
 
-/** Localized status label from the deferred `client-surface` catalog. */
+/** Localized status label reusing `stateName` for shared agent states and `client-surface` for surface-only statuses. */
 export function clientSurfacePreviewStatusLabel(status: ClientSurfacePreviewStatus): string {
   switch (status) {
     case "needs_you":
-      return t("client-surface.status_needs_you");
+      return stateName("needs_you");
     case "blocked":
       return t("client-surface.status_blocked");
     case "working":
-      return t("client-surface.status_working");
+      return stateName("working");
     case "unread":
-      return t("client-surface.status_unread");
+      return stateName("unread");
     case "idle":
-      return t("client-surface.status_idle");
+      return stateName("idle");
     case "unbound":
       return t("client-surface.status_unbound");
     case "offline":
-      return t("client-surface.status_offline");
+      return stateName("offline");
   }
 }
 

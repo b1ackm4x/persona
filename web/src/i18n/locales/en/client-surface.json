@@ -1,9 +1,4 @@
 {
-  "status_needs_you": "Needs you",
   "status_blocked": "Blocked",
-  "status_working": "Working",
-  "status_unread": "Unread",
-  "status_idle": "Idle",
-  "status_unbound": "Unassigned",
-  "status_offline": "Offline"
+  "status_unbound": "Unassigned"
 }

@@ -1,9 +1,4 @@
 {
-  "status_needs_you": "需要你处理",
   "status_blocked": "已受阻",
-  "status_working": "进行中",
-  "status_unread": "未读",
-  "status_idle": "空闲",
-  "status_unbound": "未绑定",
-  "status_offline": "离线"
+  "status_unbound": "未绑定"
 }
