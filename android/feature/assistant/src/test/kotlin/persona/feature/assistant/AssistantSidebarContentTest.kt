@@ -20,7 +20,6 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
-import androidx.compose.ui.test.not
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -561,7 +560,7 @@ class AssistantSidebarContentTest {
         // Ordinary chat: Pin takes effect immediately with no confirmation dialog.
         rule.onNodeWithText("周末出行").performTouchInput { longClick() }
         rule.waitForIdle()
-        rule.onNode(hasText("置顶") and hasClickAction() and not(hasTestTag("sidebar-pinned-heading"))).performClick()
+        rule.onNode(hasText("置顶") and hasClickAction() and hasTestTag("sidebar-pinned-heading").not()).performClick()
         rule.waitUntil(5_000) { pinnedCalls == listOf(ordinary.key) }
         rule.waitForIdle()
         assertEquals(listOf(ordinary.key), pinnedCalls)
@@ -753,7 +752,7 @@ class AssistantSidebarContentTest {
         // Unpinned direction in Recent can be pinned immediately.
         rule.onNodeWithText("增长实验").performTouchInput { longClick() }
         rule.waitForIdle()
-        rule.onNode(hasText("置顶") and hasClickAction() and not(hasTestTag("sidebar-pinned-heading"))).performClick()
+        rule.onNode(hasText("置顶") and hasClickAction() and hasTestTag("sidebar-pinned-heading").not()).performClick()
         rule.waitUntil(5_000) { pinnedCalls == listOf(unpinnedDir.key) }
 
         // Ordinary chat menu consolidates into Pin + unified "方向归属…" 3-state sheet; filing under dir-1 works.
