@@ -95,15 +95,28 @@ internal fun activeDirectionId(
     }
 }?.sessionId
 
-/** Resolves the selected ordinary Pinned conversation's opaque [Session.sessionId], else null (main, Recent, place root). */
+/**
+ * Resolves the selected Pinned row's globally unique key path (`"<machineId>/<sessionId>"`, or `"/<directionId>"` for
+ * an orthogonal external direction), else null (main, Recent, place root). The four-branch selection matches
+ * [activeDirectionId] so external direction rows in the orthogonal Pinned section (whose `machineId` is blank) reveal
+ * on the Agent shade, while the machine prefix keeps same-named sessions on different computers distinct.
+ */
 internal fun activePinnedId(
     groups: ConversationGroups,
     active: SessionKey?,
+    shadedPlace: String?,
+    merged: Boolean,
     shadeConversations: Boolean,
-): String? {
-    if (!shadeConversations || active == null) return null
-    return groups.pinned.firstOrNull { it.key == active }?.sessionId
-}
+): String? = groups.pinned.firstOrNull { session ->
+    val external = groups.externalDirections[session.sessionId]
+    val target = external?.target
+    when {
+        external == null -> shadeConversations && session.key == active
+        target == null || merged -> false
+        shadedPlace != null -> shadedPlace == AssistantSidebarShade.agent(target)
+        else -> shadeConversations && target == active
+    }
+}?.key?.path
 
 /**
  * Compact folded state tally across a set of Directions (aligned with Web `FoldedCounts` / `StateTally` priority:
@@ -135,6 +148,39 @@ internal fun directionFoldedCounts(
             status == Status.NeedsYou || (dc?.needsYou ?: 0) > 0 -> needsYou++
             !isExternal && entry.waitsInBackground -> backgroundWaiting++
             status == Status.Working || dc?.running == true -> working++
+            status == Status.Unread -> unread++
+        }
+    }
+    return DirectionFoldedCounts(
+        needsYou = needsYou,
+        backgroundWaiting = backgroundWaiting,
+        working = working,
+        unread = unread,
+    )
+}
+
+/**
+ * Compact folded tally across the Pinned section, using the same `needs_you > bg_waiting > working > unread` priority as
+ * [directionFoldedCounts]. Leader and external rows read [ConversationGroups.counts]; an ordinary pinned conversation
+ * has no leader count row, so its subtask activity comes from [ConversationGroups.conversationHome] (running and the
+ * needs-you total shared with the expanded row's label), merged with the conversation's own state.
+ */
+internal fun pinnedFoldedCounts(groups: ConversationGroups): DirectionFoldedCounts {
+    var needsYou = 0
+    var backgroundWaiting = 0
+    var working = 0
+    var unread = 0
+    for (entry in groups.pinned) {
+        val counts = groups.counts[entry.sessionId]
+        val isExternal = entry.sessionId in groups.externalDirections
+        val isLeader = !isExternal && entry.sessionId in groups.leaderIds
+        val status = if (isExternal) null else entry.conversationStatus()
+        val home = if (isExternal || isLeader) null else groups.conversationHome(entry)
+        val homeNeedsYou = home?.needsYouWithLooseRequests() ?: 0
+        when {
+            status == Status.NeedsYou || (counts?.needsYou ?: 0) > 0 || homeNeedsYou > 0 -> needsYou++
+            !isExternal && entry.waitsInBackground -> backgroundWaiting++
+            status == Status.Working || counts?.running == true || home?.running == true -> working++
             status == Status.Unread -> unread++
         }
     }
@@ -198,21 +244,27 @@ internal fun rememberSidebarSectionFoldStates(
     shadedPlace: String?,
     merged: Boolean,
     shadeConversations: Boolean,
+    forceOpen: Boolean = false,
 ): SidebarSectionFoldStates {
     var directionsFolded by remember { mutableStateOf(foldStore.directionsFolded) }
     var pinnedFolded by remember { mutableStateOf(foldStore.pinnedFolded) }
     val activeDirectionId = remember(groups, active, shadedPlace, merged, shadeConversations) {
         activeDirectionId(groups, active, shadedPlace, merged, shadeConversations)
     }
+    val activePinnedId = remember(groups, active, shadedPlace, merged, shadeConversations) {
+        activePinnedId(groups, active, shadedPlace, merged, shadeConversations)
+    }
     val directions = rememberDirectionsFoldState(
         directionsFolded = directionsFolded,
         onDirectionsFoldedChange = { directionsFolded = it; foldStore.setDirectionsFolded(it) },
         heldDirectionId = activeDirectionId,
+        forceOpen = forceOpen,
     )
     val pinned = rememberDirectionsFoldState(
         directionsFolded = pinnedFolded,
         onDirectionsFoldedChange = { pinnedFolded = it; foldStore.setPinnedFolded(it) },
-        heldDirectionId = activePinnedId(groups, active, shadeConversations),
+        heldDirectionId = activePinnedId,
+        forceOpen = forceOpen,
     )
     return SidebarSectionFoldStates(directions, pinned, activeDirectionId)
 }

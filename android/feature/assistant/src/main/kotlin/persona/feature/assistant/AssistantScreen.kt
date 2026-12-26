@@ -2648,6 +2648,9 @@ internal fun AssistantDrawer(
     val sectionFolds = rememberSidebarSectionFoldStates(
         foldStore = foldStore, groups = groups, active = active, shadedPlace = shadedPlace,
         merged = merged != null, shadeConversations = shadeConversations,
+        // Local inline search filters the sections in place; force-open both so matching rows stay visible without
+        // overwriting the persisted fold preferences (clearing the query restores them).
+        forceOpen = query.isNotBlank(),
     )
     // Wide / Merged keeps holdsCurrent; narrow drawer uses edge-triggered narrowRecentFold (use-folded.ts).
     val holdsCurrent = (merged == null || shadeConversations) && active != null && groups.recent.any { it.key == active }
@@ -3442,7 +3445,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.pinnedSidebarSection(
     val pinned = groups.pinned
     if (pinned.isEmpty()) return
     val sectionTally = if (!sectionOpen) {
-        directionFoldedCounts(pinned, groups.counts, groups.externalDirections.keys)
+        pinnedFoldedCounts(groups)
     } else null
     item(key = headerKey) {
         val label = stringResource(R.string.assistant_pinned)

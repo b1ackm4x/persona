@@ -71,10 +71,15 @@ class SidebarPinnedFoldUiTest {
         active: MutableState<SessionKey?>,
         fullWindowSearch: Boolean = false,
         arranger: ConversationArranger? = null,
+        groupsState: MutableState<ConversationGroups>? = null,
+        queryState: MutableState<String>? = null,
+        shadedPlaceState: MutableState<String?>? = null,
     ) {
         rule.setContent {
             val arrangeScope = rememberCoroutineScope()
             val activeArranger = arranger
+            val currentGroups = groupsState?.value ?: groups
+            val currentQuery = queryState?.value ?: ""
             PersonaTheme(darkTheme = false, reduceMotion = true) {
                 CompositionLocalProvider(LocalHomeDrawer provides true) {
                     if (activeArranger != null) {
@@ -87,12 +92,13 @@ class SidebarPinnedFoldUiTest {
                             .background(PersonaTheme.palette.background),
                     ) {
                         AssistantDrawer(
-                            "", {}, groups, active = active.value, hasMain = true,
+                            currentQuery, { queryState?.value = it }, currentGroups, active = active.value, hasMain = true,
                             onEnd = null, onMain = {}, onOpen = {}, onInfo = {}, onNew = {}, onSettings = {},
                             onInbox = {}, inboxCount = 0, showTodos = false,
                             fullWindowSearch = fullWindowSearch,
                             arranger = activeArranger,
                             arrangeScope = arrangeScope,
+                            shadedPlace = shadedPlaceState?.value,
                         )
                     }
                 }
@@ -206,5 +212,101 @@ class SidebarPinnedFoldUiTest {
         rule.onNodeWithText("团建计划").assertExists()
         rule.onNode(hasText("置顶") and hasClickAction()).assertDoesNotExist()
         rule.onAllNodesWithTag("sidebar-pinned-folded-tally").assertCountEquals(0)
+    }
+
+    @Test fun inlineSearchRevealsFoldedPinnedMatchesWithoutWritingPreference() {
+        SidebarFoldStore(context).setPinnedFolded(true)
+        val query = mutableStateOf("")
+        val active = activeState(main.key)
+        render(active, queryState = query)
+
+        // Starts folded with the tally.
+        rule.onNodeWithText("周报草稿").assertDoesNotExist()
+        rule.onNodeWithTag("sidebar-pinned-folded-tally").assertExists()
+
+        // Local inline search (found == null) force-opens the section so the matching pinned row stays visible.
+        rule.runOnIdle { query.value = "周报" }
+        rule.waitForIdle()
+        rule.onNodeWithText("周报草稿").assertExists()
+        rule.onNodeWithTag("sidebar-pinned-folded-tally").assertDoesNotExist()
+        assertTrue("Search must not overwrite the stored fold preference", SidebarFoldStore(context).pinnedFolded)
+
+        // Clearing the query restores the persisted folded state immediately.
+        rule.runOnIdle { query.value = "" }
+        rule.waitForIdle()
+        rule.onNodeWithText("周报草稿").assertDoesNotExist()
+        rule.onNodeWithTag("sidebar-pinned-folded-tally").assertExists()
+        assertTrue(SidebarFoldStore(context).pinnedFolded)
+    }
+
+    @Test fun switchingToSameSessionIdOnAnotherMachineEdgeReopensAfterManualCollapse() {
+        val onMachineA = Session(machineId = "machine-a", sessionId = "shared", title = "甲的会话", status = "idle")
+        val onMachineB = Session(machineId = "machine-b", sessionId = "shared", title = "乙的会话", status = "idle")
+        val crossMachineGroups = ConversationGroups(main = main, pinned = listOf(onMachineA, onMachineB))
+        val groupsState = mutableStateOf(crossMachineGroups)
+        val active = activeState(onMachineA.key)
+        SidebarFoldStore(context).setPinnedFolded(true)
+        render(active, groupsState = groupsState)
+
+        // Opening the pinned chat reveals the section despite the persisted fold.
+        rule.onNodeWithText("甲的会话").assertExists()
+
+        // Manual collapse while inside A persists the folded choice.
+        rule.onNodeWithTag("sidebar-pinned-heading").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("甲的会话").assertDoesNotExist()
+        assertTrue(SidebarFoldStore(context).pinnedFolded)
+
+        // Same opaque sessionId on another machine is a different global key: the edge trigger reopens the section.
+        rule.runOnIdle { active.value = onMachineB.key }
+        rule.waitForIdle()
+        rule.onNodeWithText("乙的会话").assertExists()
+        assertTrue(SidebarFoldStore(context).pinnedFolded)
+    }
+
+    @Test fun leavingArrangeModeRestoresPersistedPinnedFold() {
+        SidebarFoldStore(context).setPinnedFolded(true)
+        val arranger = ConversationArranger(prepare = { {} }, write = { it })
+        render(activeState(main.key), arranger = arranger)
+        rule.waitForIdle()
+        rule.onNodeWithTag("conversation-arrange-done").assertExists()
+        rule.onNodeWithTag("sidebar-pinned-heading").assertDoesNotExist()
+
+        rule.onNodeWithTag("conversation-arrange-done").performClick()
+        rule.waitForIdle()
+
+        // Back in the normal list, the persisted preference wins again.
+        rule.onNodeWithTag("sidebar-pinned-heading").assertExists()
+        rule.onNodeWithText("周报草稿").assertDoesNotExist()
+        rule.onNodeWithText("团建计划").assertDoesNotExist()
+        rule.onNodeWithTag("sidebar-pinned-folded-tally").assertExists()
+        assertTrue(SidebarFoldStore(context).pinnedFolded)
+    }
+
+    @Test fun removingActivePinnedConversationResetsHoldAndKeepsPreference() {
+        SidebarFoldStore(context).setPinnedFolded(true)
+        val remainingUnread = Session(
+            machineId = "hub", sessionId = "p2", title = "团建计划", status = "done", state = "unread",
+        )
+        val groupsState = mutableStateOf(groups)
+        val active = activeState(pinnedUnread.key)
+        render(active, groupsState = groupsState)
+
+        // The active pinned conversation temporarily reveals the folded section.
+        rule.onNodeWithText("周报草稿").assertExists()
+
+        // Unpin p1 (the active conversation) and return to Main: the hold clears and the section folds again.
+        rule.runOnIdle {
+            groupsState.value = groups.copy(
+                pinned = listOf(remainingUnread),
+                pinnedIds = setOf(remainingUnread.sessionId),
+            )
+            active.value = main.key
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("周报草稿").assertDoesNotExist()
+        rule.onNodeWithText("团建计划").assertDoesNotExist()
+        rule.onNodeWithTag("sidebar-pinned-folded-tally").assertExists()
+        assertTrue(SidebarFoldStore(context).pinnedFolded)
     }
 }
